@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace FireflyIII\Financial;
 
-use DateTimeImmutable;
-use DateTimeZone;
+use Carbon\Carbon;
 use FireflyIII\Models\UserGroup;
+use FireflyIII\Support\Repositories\Recurring\CalculateRangeOccurrences;
 use Generator;
 use Illuminate\Validation\ValidationException;
 
 final class Schedule
 {
+    use CalculateRangeOccurrences;
+
     public const TYPES = ['schedule', 'schedule_exception', 'schedule_change', 'schedule_end'];
 
     public static function apply(UserGroup $group, array $cmd, array $facts): array
@@ -54,6 +56,19 @@ final class Schedule
             $updated = [$ref => ['kind' => 'schedule', 'ref' => $ref, 'data' => $data]];
             foreach ($facts as $fact) {
                 $plan = $fact['data'];
+                // Ending a rule cannot orphan an existing settlement link.
+                if ('schedule_end' === $type) {
+                    $targets = match ($fact['kind']) {
+                        'invoice' => [$plan['occurrence_id'] ?? ''],
+                        'payment' => ($plan['reversed'] ?? false) ? [] : array_column($plan['allocations'], 'target'),
+                        default => [],
+                    };
+                    foreach ($targets as $target) {
+                        if (str_starts_with($target, $ref.'@')) {
+                            self::require(substr($target, -10) < $data['end'], 'effective_from');
+                        }
+                    }
+                }
                 if ('arrangement' !== $fact['kind'] || 'confirmed' !== $plan['status']) {
                     continue;
                 }
@@ -129,6 +144,10 @@ final class Schedule
         }
         self::require(isset($rule['anchor']) && $date >= $rule['anchor'] && (!isset($rule['end']) || $date < $rule['end']), $field);
         if ('schedule_end' === $type) {
+            // A cycle pulled before the cutoff may already be overdue.
+            foreach ($rule['exceptions'] ?? [] as $original => $edit) {
+                self::require($original < $date || ($edit['date'] ?? $original) >= $date, $field);
+            }
             $rule['end'] = $date;
             return $rule;
         }
@@ -164,24 +183,43 @@ final class Schedule
             return;
         }
 
-        $start = new DateTimeImmutable($anchor, new DateTimeZone('UTC'));
+        // Treat local dates as calendar labels, never convert them between zones.
+        $start = Carbon::parse($anchor, 'UTC')->startOfDay();
+        $end = Carbon::parse($through, 'UTC')->endOfDay();
+        $native = new self();
         if (in_array($cadence, ['weekly', 'fortnightly'], true)) {
-            $step = 'weekly' === $cadence ? '+7 days' : '+14 days';
-            for ($day = $start; $day->format('Y-m-d') <= $through && (int) $day->format('Y') <= 9999; $day = $day->modify($step)) {
-                yield $day->format('Y-m-d');
+            $stride = 'weekly' === $cadence ? 1 : 2;
+            // Bound native result arrays without resetting fortnightly parity.
+            while ($start <= $end) {
+                $next = $start->copy()->addWeeks(52);
+                $until = min($end, $next->copy()->subDay()->endOfDay());
+                foreach ($native->getWeeklyInRange($start, $until, $stride, $start->format('N')) as $day) {
+                    yield $day->toDateString();
+                }
+                $start = $next;
             }
             return;
         }
 
-        $month = $start->modify('first day of this month');
-        while ($month->format('Y-m-d') <= $through && (int) $month->format('Y') <= 9999) {
-            foreach ($rule['days'] ?? [(int) $start->format('d')] as $day) {
-                $date = sprintf('%s-%02d', $month->format('Y-m'), min((int) $month->format('t'), $day));
-                if ($date >= $anchor && $date <= $through) {
+        // Start on day one to avoid overflow when the first slot precedes the anchor.
+        $slots = $rule['days'] ?? [$start->day];
+        $start->startOfMonth();
+        while ($start <= $end) {
+            $next = $start->copy()->addYear();
+            $until = min($end, $next->copy()->subDay()->endOfDay());
+            $dates = [];
+            foreach ($slots as $slot) {
+                foreach ($native->getMonthlyInRange($start->copy(), $until, 1, (string) $slot) as $day) {
+                    $dates[] = $day->toDateString();
+                }
+            }
+            sort($dates);
+            foreach ($dates as $date) {
+                if ($date >= $anchor) {
                     yield $date;
                 }
             }
-            $month = $month->modify('+1 month');
+            $start = $next;
         }
     }
 

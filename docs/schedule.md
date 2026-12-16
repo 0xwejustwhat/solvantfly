@@ -1,5 +1,15 @@
 # Schedule commands
 
+## Cycle identity and settlement
+
+Firefly's `CalculateRangeOccurrences` supplies the read-only weekly and monthly calculations. Fortnightly uses every second week from the anchor; twice-monthly merges two monthly ranges starting at the anchor month and discards earlier dates. The range is requested in bounded chunks, not a capped preview. Calendar dates are not converted across time zones. No native recurrence is created or triggered.
+
+For a January 31 rule, the next IDs end in `2026-02-28` and `2026-03-31`. Moving February to March 2 changes neither its ID nor its series terms. A March 1 change first affects March 31. Two cycles moved onto the same day remain distinct. Each snapshot includes a cycle once by selected date through the cutoff, even if its original date lies later. Earlier unpaid remainders coexist with the new cycle; don't add successive snapshots together.
+
+`schedule_end` uses the first excluded **original** date. Choose a cutoff after arrears. A cutoff that would remove an invoiced cycle, a non-reversed payment allocation target, or a cycle already moved before that cutoff returns 422. Ending is not a release or a reversal. The command has no as-of date or release reason, so it cannot distinguish an unlinked backdated cancellation from a prospective end. Native journals need an explicit settlement link; a matching date alone does not remove a projection.
+
+## Commands
+
 Flat commands. All dates are household-local YYYY-MM-DD. Examples in batch order:
 
 ```json
