@@ -2,6 +2,14 @@
 
 Proposed release scope · [Implementation plan](solvantfly-implementation-plan-v0.1.md)
 
+## Architectural requirements
+
+**SolvantFly extends Firefly III. Firefly remains the accounting engine.** Financial correctness, preservation of native accounting authority and practical upstream upgrades are all release requirements. Correct numbers from a replacement ledger do not qualify.
+
+Firefly owns account management and ownership, transaction validation, creation, modification and reversal, double-entry journals, account balances, liability accounting, budget consumption, authentication and authorization. SolvantFly adds missing relationships and rules. For example, Firefly records a debt payment; SolvantFly identifies which invoices it satisfies. An allocation is not a second debt balance.
+
+Reuse existing behavior first, then configure it, extend it or make a focused upstream-code change. Prefer a small native patch over a workaround that duplicates the subsystem. If these requirements conflict, stop the affected work and present the demonstrated limitation and alternatives to the project owner. Replacing a native responsibility requires explicit architectural approval before implementation.
+
 ## What the product does
 
 A household or an application acting for it can answer **what do we have, what do we owe, what do we still expect, and why?** A bank transaction changes the books once. A related payment reduces the right obligation. A corrected paycheck changes that payday, not every future one. A client can retrieve the whole answer at a single revision without understanding the database.
