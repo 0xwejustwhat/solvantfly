@@ -28,6 +28,25 @@ Send one JSON object per request. Examples in order (replace numeric IDs with yo
 
 Read-only `data`: `as_of`, `checking_cents` and `debt_cents` (positive owed) from native legs through that day across distinct configured accounts, `occurrences` (expectation ID, invoice ID or null, due, remaining_cents), `events` (all receipts including superseded events), `unresolved` (observation IDs). Includes overdue and open items through day +89 inclusive, not zero balances. Do not add liability balance to open invoices: they describe the same debt. This is a date cut of current corrected facts, not a stored historical forecast. History and review status are not date-filtered. Intended for small ledgers; no pagination, mixed currency, or concurrent external journal editing support. Rolling back the migration drops application history without undoing native postings.
 
+## Reviewing debit evidence
+
+Use the same POST and GET. `events` preserves original commands and receipts; never infer current links by reading an old `matched` or retry response. GET `evidence` lists one row per original observation, with its stable `observation` source, latest `head` (initially that source), last debit fields, `removed`, current `matched` payment source or null and current `candidates`. Candidates include claimed payments; only one observation can claim each payment. `unresolved` lists live unmatched observation sources. This review is current even for earlier `as_of` dates.
+
+Example after the payment correction above, with each `previous` copied from the preceding head:
+
+```jsonl
+{"source":"edit:1","kind":"revision","observation":"feed:7","previous":"feed:7","date":"2026-01-12","checking":1,"liability":3,"cents":4000}
+{"source":"link:1","kind":"confirmation","observation":"feed:7","previous":"edit:1","payment":"q"}
+{"source":"undo:1","kind":"release","observation":"feed:7","previous":"link:1"}
+{"source":"drop:1","kind":"removal","observation":"feed:7","previous":"undo:1"}
+{"source":"back:1","kind":"revision","observation":"feed:7","previous":"drop:1","date":"2026-01-12","checking":1,"liability":3,"cents":4000}
+```
+
+* Each successful command returns the recorded command and advances the head to its fresh `source`. Stale head, missing observation, unavailable target or invalid transition: 409; reload before deciding again. Identical retries return historical success without advancing anything.
+* `confirmation` selects or switches to an unclaimed current exact candidate. `release` clears a live match. Payment replacement invalidates the old link without advancing the observation head. A new confirmation must name the active payment, even if its amount and date did not change.
+* `removal` withdraws a live observation and frees its claim; the row remains visible but has no candidates. `revision` supplies all debit fields and clears any claim, including when restoring removed evidence. Only initial observation submission can auto-match. Never use a fresh observation ID for a revision.
+* None of these commands posts, reverses or reallocates money. They refer only to managed invoice payments, not arbitrary journals or scheduled executions. A provider adapter must map stable identities and explicit deletion notices; missing rows alone do nothing.
+
 ## Additional registration and scheduled posting commands
 
 Use the same routes, IDs, currency and source/retry rules. No additional migration. Examples (independent IDs):

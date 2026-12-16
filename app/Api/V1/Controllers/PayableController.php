@@ -43,6 +43,8 @@ final class PayableController extends Controller
     public function store(Request $request): array
     {
         $group = $this->validateUserGroup($request);
+        $reference = ['observation' => 'required|string', 'previous' => 'required|string'];
+        $debit = ['date' => 'required|date_format:Y-m-d', 'checking' => 'required|integer|min:1', 'liability' => 'required|integer|min:1'];
         $fields = match ($request->input('kind')) {
             'spending' => ['budget' => 'required|integer|min:1', 'due' => 'required|date_format:Y-m-d'],
             'schedule' => [
@@ -63,16 +65,17 @@ final class PayableController extends Controller
                 'expectation' => 'required|string', 'due' => 'required|date_format:Y-m-d',
                 'date' => 'required|date_format:Y-m-d',
             ],
-            'observation' => [
-                'date' => 'required|date_format:Y-m-d', 'checking' => 'required|integer|min:1', 'liability' => 'required|integer|min:1',
-            ],
+            'observation' => $debit,
+            'revision' => $reference + $debit,
+            'confirmation' => $reference + ['payment' => 'required|string'],
+            'removal', 'release' => $reference,
             'payment' => ['replaces' => 'sometimes|required|string', 'date' => 'required|date_format:Y-m-d', 'applications' => 'required|array|min:1|max:50'],
             default => [],
         };
         $cmd = $request->validate([
             'source' => ['required', 'string', 'regex:/^[a-z][a-z0-9._:-]{0,99}$/D'],
-            'kind' => 'required|in:expectation,invoice,payment,observation,cash,credit,schedule,execution,spending',
-            'cents' => in_array($request->input('kind'), ['cash', 'spending'], true) ? 'missing' : 'required|integer|min:1|max:999999999',
+            'kind' => 'required|in:expectation,invoice,payment,observation,revision,confirmation,removal,release,cash,credit,schedule,execution,spending',
+            'cents' => in_array($request->input('kind'), ['cash', 'spending', 'confirmation', 'removal', 'release'], true) ? 'missing' : 'required|integer|min:1|max:999999999',
         ] + $fields);
         $this->ensure(!array_diff_key($request->all(), $cmd) && is_int($cmd['cents'] ?? 0), 422);
 
@@ -109,6 +112,7 @@ final class PayableController extends Controller
                 'cash', 'credit' => $this->registerAccount($group, $events, $cmd),
                 'expectation' => $this->expectation($group, $cmd),
                 'invoice' => $this->invoice($group, $events, $cmd),
+                'confirmation', 'revision', 'removal', 'release' => $this->review($group, $events, $cmd),
                 'observation' => $this->observe($group, $events, $cmd),
                 'payment' => $this->payment($group, $events, $cmd),
             };
@@ -333,9 +337,65 @@ final class PayableController extends Controller
         return array_diff_key($events, array_flip(array_column($events, 'replaces')));
     }
 
-    private function observe(UserGroup $group, array $events, array $cmd): array
+    // Fold receipts in insertion order. Never infer a new claim from changed facts.
+    private function evidence(array $events): array
+    {
+        $rows = [];
+        foreach ($events as $key => $event) {
+            $kind = $event['kind'];
+            if ('observation' === $kind) {
+                $rows[$key] = ['observation' => $key, 'head' => $key, 'removed' => false, 'matched' => $event['matched']];
+            } elseif (isset($event['observation'])) {
+                $id = $event['observation'];
+                $rows[$id]['head'] = $key;
+                $rows[$id]['removed'] = 'removal' === $kind;
+                $rows[$id]['matched'] = $event['payment'] ?? null;
+            } else {
+                continue;
+            }
+            if (in_array($kind, ['observation', 'revision'], true)) {
+                $id = $event['observation'] ?? $key;
+                $rows[$id] = array_replace($rows[$id], array_intersect_key($event, array_flip(['date', 'checking', 'liability', 'cents'])));
+            }
+        }
+        foreach ($rows as $id => $row) {
+            $rows[$id]['candidates'] = $row['removed'] ? [] : $this->candidates($events, $row);
+            if (!in_array($row['matched'], $rows[$id]['candidates'], true)) {
+                $rows[$id]['matched'] = null;
+            }
+        }
+
+        return $rows;
+    }
+
+    private function review(UserGroup $group, array $events, array $cmd): array
+    {
+        $rows = $this->evidence($events);
+        $row = $rows[$cmd['observation']] ?? null;
+        $this->ensure($row && $row['head'] === $cmd['previous'], 409);
+        if ('revision' === $cmd['kind']) {
+            $this->validateDebit($group, $cmd);
+        } else {
+            $this->ensure(!$row['removed'], 409);
+            if ('confirmation' === $cmd['kind']) {
+                $this->ensure(in_array($cmd['payment'], $row['candidates'], true)
+                    && !in_array($cmd['payment'], array_column($rows, 'matched'), true), 409);
+            }
+            if ('release' === $cmd['kind']) {
+                $this->ensure(null !== $row['matched'], 409);
+            }
+        }
+
+        return [];
+    }
+
+    private function validateDebit(UserGroup $group, array $cmd): void
     {
         $this->ensure($group->accounts()->whereIn('id', [$cmd['checking'], $cmd['liability']])->count() === 2, 422);
+    }
+
+    private function candidates(array $events, array $cmd): array
+    {
         $matches = [];
         foreach ($events as $key => $payment) {
             if ('payment' !== $payment['kind'] || $payment['cents'] !== $cmd['cents'] || $payment['date'] !== $cmd['date']) {
@@ -347,7 +407,15 @@ final class PayableController extends Controller
                 $matches[] = $key;
             }
         }
-        $match = 1 === count($matches) && !in_array($matches[0], array_column($events, 'matched'), true) ? $matches[0] : null;
+
+        return $matches;
+    }
+
+    private function observe(UserGroup $group, array $events, array $cmd): array
+    {
+        $this->validateDebit($group, $cmd);
+        $matches = $this->candidates($events, $cmd);
+        $match = 1 === count($matches) && !in_array($matches[0], array_column($this->evidence($events), 'matched'), true) ? $matches[0] : null;
 
         return ['matched' => $match, 'candidates' => $matches];
     }
@@ -432,8 +500,9 @@ final class PayableController extends Controller
             $events = $this->active($events);
             $this->verifyJournals($group, $events);
             $unresolved = [];
-            foreach ($events as $key => $event) {
-                if ('observation' === $event['kind'] && !isset($events[$event['matched']])) {
+            $evidence = $this->evidence($events);
+            foreach ($evidence as $key => $row) {
+                if (!$row['removed'] && null === $row['matched']) {
                     $unresolved[] = $key;
                 }
             }
@@ -496,6 +565,7 @@ final class PayableController extends Controller
                 'cash_cents' => $cash, 'card_debt_cents' => $cardDebt, 'available_credit_cents' => $limit - $cardDebt,
                 'income' => $income, 'spending' => $spending,
                 'occurrences' => $occurrences, 'events' => array_values($history), 'unresolved' => $unresolved,
+                'evidence' => array_values($evidence),
             ]];
         });
     }
