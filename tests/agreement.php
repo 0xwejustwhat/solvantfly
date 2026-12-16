@@ -24,7 +24,7 @@ function checkValue(mixed $want, mixed $got): void
 
 function submit(array $facts, array $cmd): array
 {
-    $handler = $cmd['type'] === 'schedule' ? Schedule::class : Agreement::class;
+    $handler = in_array($cmd['type'], Schedule::TYPES, true) ? Schedule::class : Agreement::class;
     return array_column($handler::apply(new UserGroup(), $cmd, $facts), null, 'ref') + $facts;
 }
 
@@ -74,6 +74,17 @@ $read = snapshot($partial);
 checkValue(30500, $read['agreements'][0]['installments'][1]['amount']);
 checkValue(30500, array_sum(array_column($read['occurrences'], 'remaining')));
 checkValue(20000, array_column($read['occurrences'], 'remaining', 'id')[$split['occurrence']]);
+checkValue(20000, array_column($read['occurrences'], 'arithmetic_amount', 'id')[$split['occurrence']]);
+$legacy = $partial;
+$legacy['rent']['data']['amount'] = 30000;
+$changed = snapshot($legacy);
+checkValue(0, array_column($changed['occurrences'], 'remaining', 'id')[$split['occurrence']]);
+checkValue('target_changed', $changed['review'][0]['reason']);
+$edit = ['type' => 'schedule_exception', 'ref' => 'rent', 'original_date' => '2026-01-01', 'amount' => 65000];
+invalid(submit($proposal, $edit), $confirm);
+invalid($partial, ['amount' => 30000] + $edit);
+invalid($partial, ['type' => 'schedule_end', 'ref' => 'rent', 'effective_from' => '2026-01-01']);
+invalid($partial, ['ref' => 'split-part-0'] + $edit);
 print "arrangements passed\n";
 
 $card = submit([], ['ref' => 'card', 'amount' => 25000] + $bill);

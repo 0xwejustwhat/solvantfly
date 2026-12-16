@@ -103,7 +103,7 @@ final class Batch
 
             return [['kind' => 'wallet', 'ref' => '_wallet', 'data' => ['account_id' => Native::wallet($group)]]];
         }
-        foreach ([Schedule::class, Settlement::class, Spending::class, Agreement::class] as $handler) {
+        foreach ([Schedule::class, Settlement::class, Spending::class, Agreement::class, Checkpoint::class] as $handler) {
             if (in_array($command['type'], $handler::TYPES, true)) {
                 return $handler::apply($group, $command, $facts);
             }

@@ -51,6 +51,22 @@ final class Schedule
         } else {
             self::require('schedule' === ($facts[$ref]['kind'] ?? null), 'ref');
             $data = self::amend($facts[$ref]['data'], $type, $cmd);
+            $updated = [$ref => ['kind' => 'schedule', 'ref' => $ref, 'data' => $data]];
+            foreach ($facts as $fact) {
+                $plan = $fact['data'];
+                if ('arrangement' !== $fact['kind'] || 'confirmed' !== $plan['status']) {
+                    continue;
+                }
+                $ids = [$plan['occurrence'], ...array_column($plan['installments'], 'id')];
+                if (isset($plan['fee']['id'])) {
+                    $ids[] = $plan['fee']['id'];
+                }
+                foreach ($ids as $id) {
+                    if (str_starts_with($id, $ref.'@')) {
+                        self::require(Settlement::cycle($facts, $id) === Settlement::cycle($updated, $id), 'ref');
+                    }
+                }
+            }
         }
 
         return [['kind' => 'schedule', 'ref' => $ref, 'data' => $data]];

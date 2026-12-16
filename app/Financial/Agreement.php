@@ -30,7 +30,8 @@ final class Agreement
         if ('agreement' === $kind) {
             return [['kind' => $kind, 'ref' => $ref, 'data' => self::terms($group, $facts, $cmd)]];
         }
-        $cycle = self::cycle($facts, $cmd['occurrence'] ?? null);
+        $cycle = Settlement::cycle($facts, $cmd['occurrence'] ?? null);
+        self::require('out' === $cycle['direction'], 'occurrence');
         $writes = [];
         if ('charge' === $kind) {
             self::require(in_array($cmd['status'] ?? null, ['assessed', 'estimated'], true), 'status');
@@ -48,7 +49,14 @@ final class Agreement
         }
         self::require(in_array($cmd['status'] ?? null, ['confirmed', 'proposed'], true), 'status');
         self::payments($cmd['installments'] ?? null, $cmd['covered'] ?? null);
-        self::require($cmd['covered'] <= $cycle['remaining'], 'covered');
+        $journals = in_array('payment', array_column($facts, 'kind'), true) ? SettlementBooks::read($group)[0] : [];
+        [$remaining] = Settlement::available($facts, $journals, $cycle['id'], $cycle['amount']);
+        self::require($cmd['covered'] <= $remaining, 'covered');
+        $version = hash('sha256', json_encode([$cycle, $remaining], JSON_THROW_ON_ERROR));
+        if (isset($saved)) {
+            self::require(($saved['data']['target_version'] ?? null) === $version, 'occurrence');
+        }
+        $cmd['target_version'] = $version;
         if (isset($cmd['fee'])) {
             self::payment($cmd['fee']);
         }
@@ -129,23 +137,17 @@ final class Agreement
         return intdiv($basis * $bps + $offset, 10000);
     }
 
-    private static function cycle(array $facts, mixed $id): array
+    public static function covered(array $facts, string $id): int
     {
-        self::require(is_string($id) && 1 === substr_count($id, '@'), 'occurrence');
-        [$ref, $day] = explode('@', $id);
-        self::date($day);
-        self::require('schedule' === ($facts[$ref]['kind'] ?? null), 'occurrence');
-        $out = ['occurrences' => []];
-        Schedule::render([$ref => $facts[$ref]], $day, $day, $out);
-        $cycle = array_column($out['occurrences'], null, 'id')[$id] ?? null;
-        self::require('out' === ($cycle['direction'] ?? null), 'occurrence');
+        $covered = 0;
         foreach ($facts as $fact) {
             $data = $fact['data'];
             if ('arrangement' === $fact['kind'] && 'confirmed' === $data['status'] && $id === $data['occurrence']) {
-                $cycle['remaining'] -= $data['covered'];
+                $covered += $data['covered'];
             }
         }
-        return $cycle;
+
+        return $covered;
     }
 
     // Reuse ordinary one-off obligations so payments have normal allocation targets.
@@ -224,7 +226,11 @@ final class Agreement
             if ('confirmed' === $data['status']) {
                 if (isset($index[$id])) {
                     $original = &$out['occurrences'][$index[$id]];
-                    $original['remaining'] -= $data['covered'];
+                    if ($original['remaining'] < $data['covered']) {
+                        $out['review'][] = ['ref' => $fact['ref'], 'target' => $id, 'reason' => 'target_changed'];
+                    }
+                    $original['remaining'] = max(0, $original['remaining'] - $data['covered']);
+                    $original['arithmetic_amount'] = $original['remaining'];
                     $original['replaced_by'][] = $fact['ref'];
                     if (0 === $original['remaining']) {
                         $original['status'] = 'replaced';

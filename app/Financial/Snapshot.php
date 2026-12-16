@@ -57,6 +57,7 @@ final class Snapshot
                 unset($account);
             }
             $facts = Batch::facts($rows('sf_facts'));
+            Checkpoint::render($facts, $journals, $asOf, $through, $out);
             Schedule::render($facts, $asOf, $through, $out);
             Settlement::render($facts, $journals, $asOf, $through, $out);
             Spending::render($group, $facts, $journals, $asOf, $through, $revision, $out);

@@ -22,6 +22,7 @@ The snapshot is a JSON object, not a paginated list. Signed `accounts[].balance`
 
 `POST commitments` takes a request ID (1–100 ASCII letters, digits, dot, colon, underscore or hyphen), `expected_revision` (integer) and ordered `commands` (1–100 objects). Each command has a `type`. Fact references share one household namespace. Response: `request_id`, `previous_revision`, `revision`, `changes` (command index, kind, ref and data). A retry returns the original response, not today's links. Re-read the snapshot for current state. On 409 refresh before making a new decision. On 422 correct the indicated field. A batch commits or rolls back together. No automatic retry of ambiguous posts with a different ID.
 
+- [Balance reports and reconciliation](checkpoints.md)
 - [Schedules](schedule.md)
 - [Invoices, payments and evidence](settlement.md)
 - [Spending](spending.md)

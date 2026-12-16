@@ -67,6 +67,7 @@ final class Settlement
             $payer = $cmd['account_id'] ?? null;
             if (null !== $cycle) {
                 $row = self::cycle($facts, $cycle);
+                self::require(0 === Agreement::covered($facts, $cycle), 'occurrence_id');
                 self::require('out' === $row['direction'], 'occurrence_id');
                 self::require(null === $payer || null === $row['account_id'] || $row['account_id'] === $payer, 'account_id');
                 $payer ??= $row['account_id'];
@@ -171,7 +172,7 @@ final class Settlement
         return !($data['reversed'] ?? false) && isset($journals[$id]) && self::matches($data['movement'], $journals[$id]);
     }
 
-    private static function cycle(array $facts, mixed $target): array
+    public static function cycle(array $facts, mixed $target): array
     {
         self::require(is_string($target) && 1 === substr_count($target, '@'), 'target');
         [$ref, $day] = explode('@', $target);
@@ -216,24 +217,36 @@ final class Settlement
             }
             $funding = 'deposit' === $movement['type'] ? 'destination_id' : 'source_id';
             self::require(null === $account || $movement[$funding] === $account, $funding);
-            foreach ($facts as $fact) {
-                $data = $fact['data'];
-                self::require('invoice' !== $fact['kind'] || $data['occurrence_id'] !== $target, 'target');
-                if ('payment' !== $fact['kind'] || !self::current($data, $journals)) {
-                    continue;
-                }
-                foreach ($data['allocations'] as $other) {
-                    if ($other['target'] === $target) {
-                        self::require(!($other['full'] ?? false), 'target');
-                        if (null !== $limit) {
-                            $limit -= $other['amount'];
-                        }
+            [$limit, $covered] = self::available($facts, $journals, $target, $limit);
+            // A replacement may change an estimate, never forgive booked or rearranged principal.
+            self::require($full && ($invoice || $covered > 0) ? $amount === $limit : ($full || null === $limit || $amount <= $limit), 'amount');
+        }
+    }
+
+    // Reserve all current allocations, including future postings not yet reflected in cash.
+    public static function available(array $facts, array $journals, string $target, ?int $limit): array
+    {
+        $covered = Agreement::covered($facts, $target);
+        if (null !== $limit) {
+            $limit -= $covered;
+        }
+        foreach ($facts as $fact) {
+            $data = $fact['data'];
+            self::require('invoice' !== $fact['kind'] || $data['occurrence_id'] !== $target, 'target');
+            if ('payment' !== $fact['kind'] || !self::current($data, $journals)) {
+                continue;
+            }
+            foreach ($data['allocations'] as $other) {
+                if ($other['target'] === $target) {
+                    self::require(!($other['full'] ?? false), 'target');
+                    if (null !== $limit) {
+                        $limit -= $other['amount'];
                     }
                 }
             }
-            // A replacement may change an estimate, never forgive a booked liability.
-            self::require($invoice && $full ? $amount === $limit : ($full || null === $limit || $amount <= $limit), 'amount');
         }
+
+        return [$limit, $covered];
     }
 
     public static function render(array $facts, array $journals, string $asOf, string $through, array &$out): void
