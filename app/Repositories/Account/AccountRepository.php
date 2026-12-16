@@ -74,7 +74,7 @@ final class AccountRepository implements AccountRepositoryInterface, UserGroupIn
     {
         /** @var AccountDestroyService $service */
         $service = app(AccountDestroyService::class);
-        $service->destroy($account, $moveTo);
+        DB::transaction(static fn () => $service->destroy($account, $moveTo));
 
         return true;
     }
@@ -940,7 +940,7 @@ final class AccountRepository implements AccountRepositoryInterface, UserGroupIn
         $factory = app(AccountFactory::class);
         $factory->setUser($this->user);
 
-        return $factory->create($data);
+        return DB::transaction(static fn () => $factory->create($data));
     }
 
     /**
@@ -952,6 +952,6 @@ final class AccountRepository implements AccountRepositoryInterface, UserGroupIn
         /** @var AccountUpdateService $service */
         $service = app(AccountUpdateService::class);
 
-        return $service->update($account, $data);
+        return DB::transaction(static fn () => $service->update($account, $data));
     }
 }

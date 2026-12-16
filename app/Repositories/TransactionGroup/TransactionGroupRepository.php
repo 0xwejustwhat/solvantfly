@@ -81,7 +81,7 @@ final class TransactionGroupRepository implements TransactionGroupRepositoryInte
     {
         Log::debug(sprintf('Now in %s', __METHOD__));
         $service = new TransactionGroupDestroyService();
-        $service->destroy($group);
+        DB::transaction(static fn () => $service->destroy($group));
     }
 
     #[Override]
@@ -349,6 +349,12 @@ final class TransactionGroupRepository implements TransactionGroupRepositoryInte
     #[Override]
     public function store(array $data): TransactionGroup
     {
+        // A journal, both signed legs and native processing must share one commit.
+        return DB::transaction(fn () => $this->storeGroup($data));
+    }
+
+    private function storeGroup(array $data): TransactionGroup
+    {
         /** @var TransactionGroupFactory $factory */
         $factory                = app(TransactionGroupFactory::class);
         $factory->setUser($data['user']);
@@ -390,7 +396,7 @@ final class TransactionGroupRepository implements TransactionGroupRepositoryInte
         /** @var GroupUpdateService $service */
         $service = app(GroupUpdateService::class);
 
-        return $service->update($transactionGroup, $data);
+        return DB::transaction(static fn () => $service->update($transactionGroup, $data));
     }
 
     private function expandJournal(TransactionJournal $journal): array

@@ -77,6 +77,12 @@ final class UpdateController extends Controller
      */
     public function update(UpdateRequest $request, TransactionGroup $transactionGroup): JsonResponse
     {
+        // The post-update event recalculates both legs outside the repository.
+        return \Illuminate\Support\Facades\DB::transaction(fn () => $this->updateWithEvents($request, $transactionGroup));
+    }
+
+    private function updateWithEvents(UpdateRequest $request, TransactionGroup $transactionGroup): JsonResponse
+    {
         $data                     = $request->getAll();
         Log::debug('Now in update routine for transaction group', $data);
         $oldHash                  = $this->groupRepository->getCompareHash($transactionGroup);
