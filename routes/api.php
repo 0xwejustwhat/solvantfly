@@ -22,6 +22,7 @@
 
 declare(strict_types=1);
 
+use FireflyIII\Api\V1\Controllers\FinancialController;
 use FireflyIII\Api\V1\Controllers\System\CronController;
 use FireflyIII\Api\V1\Controllers\System\ReleaseNotesController;
 use Illuminate\Support\Facades\Route;
@@ -35,6 +36,9 @@ use Illuminate\Support\Facades\Route;
  *     \__/      |_|    | _| `._____| \______/   \______/      |__|     |_______|_______/
  */
 
+
+Route::get('v1/financial-snapshot', [FinancialController::class, 'snapshot'])->name('api.v1.financial-snapshot');
+Route::post('v1/commitments', [FinancialController::class, 'store'])->name('api.v1.commitments');
 
 // API route for cron
 Route::group(

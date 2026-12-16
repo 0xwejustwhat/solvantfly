@@ -87,6 +87,10 @@ return new class extends Migration {
                 END IF;
                 payload := to_jsonb(NEW);
                 IF TG_OP = 'UPDATE' AND payload = to_jsonb(OLD) THEN RETURN NULL; END IF;
+                -- Firefly repairs display order on native account GETs. No financial fact changed.
+                IF TG_OP = 'UPDATE' AND TG_TABLE_NAME = 'accounts'
+                   AND payload - 'order' - 'updated_at' = to_jsonb(OLD) - 'order' - 'updated_at'
+                THEN RETURN NULL; END IF;
                 IF TG_ARGV[0] = 'child' THEN
                     -- Serialize child capture against concurrent parent reassignment.
                     EXECUTE format('SELECT user_group_id FROM %I WHERE id = $1 FOR SHARE', TG_ARGV[1])

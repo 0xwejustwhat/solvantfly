@@ -2,6 +2,18 @@ from harness import FinancialTest
 
 
 class Atomic(FinancialTest):
+    def test_native_reads_leave_revision_unchanged(self):
+        a = self.a
+        start = a.snapshot()
+        a.balance(a.checking)
+        changed = self.sql(f'''SELECT n.source, n.since, k FROM sf_history_versions n
+            LEFT JOIN sf_history_versions p ON p.row_id=n.row_id AND p.source=n.source AND p.until=n.since
+            CROSS JOIN LATERAL jsonb_object_keys(n.image) k
+            WHERE n.group_id={a.group} AND n.since>{start['revision']}
+            AND (n.image->k) IS DISTINCT FROM (p.image->k)''')
+        self.assertEqual('', changed)
+        self.assertEqual(start, a.snapshot())
+
     def test_native_transaction_boundaries(self):
         a = self.a
 
