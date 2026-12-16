@@ -28,6 +28,17 @@ Send one JSON object per request. Examples in order (replace numeric IDs with yo
 
 Read-only `data`: `as_of`, `checking_cents` and `debt_cents` (positive owed) from native legs through that day across distinct configured accounts, `occurrences` (expectation ID, invoice ID or null, due, remaining_cents), `events` (all receipts including superseded events), `unresolved` (observation IDs). Includes overdue and open items through day +89 inclusive, not zero balances. Do not add liability balance to open invoices: they describe the same debt. This is a date cut of current corrected facts, not a stored historical forecast. History and review status are not date-filtered. Intended for small ledgers; no pagination, mixed currency, or concurrent external journal editing support. Rolling back the migration drops application history without undoing native postings.
 
+## Applying an existing deposit
+
+POST an explicit full replacement for one scheduled income occurrence. `due` is the original occurrence, `date` and `cents` the actual deposit. Use the existing transaction group and journal IDs as JSON integers. Neither command moves money.
+
+```jsonl
+{"source":"match:1","kind":"receipt","schedule":"salary","due":"2026-01-31","date":"2026-02-02","cents":26000,"native_group":5,"native_journal":5}
+{"source":"undo:1","kind":"unlink","link":"match:1"}
+```
+
+Only one active claim per journal and occurrence. Requires an owned single journal with matching signed legs, currency, date and no budget. A receipt suppresses only that due date from the posting date onward. Unlink reopens the occurrence without removing the deposit; use a fresh source to relink. Active links are receipts not targeted by an unlink. Native drift can block reads with 409; unlink the stale receipt by source. Posting and linking separately leaves an intermediate unreconciled state. No automatic discovery, partial receipts or protection against concurrent native edits.
+
 ## Reviewing debit evidence
 
 Use the same POST and GET. `events` preserves original commands and receipts; never infer current links by reading an old `matched` or retry response. GET `evidence` lists one row per original observation, with its stable `observation` source, latest `head` (initially that source), last debit fields, `removed`, current `matched` payment source or null and current `candidates`. Candidates include claimed payments; only one observation can claim each payment. `unresolved` lists live unmatched observation sources. This review is current even for earlier `as_of` dates.

@@ -52,6 +52,11 @@ final class PayableController extends Controller
                 'due' => 'required|date_format:Y-m-d', 'cadence' => 'required|in:monthly,fortnightly',
                 'count' => 'sometimes|required|integer|min:1|max:1200',
             ],
+            'receipt' => [
+                'schedule' => 'required|string', 'date' => 'required|date_format:Y-m-d', 'due' => 'required|date_format:Y-m-d',
+                'native_group' => 'required|integer|min:1', 'native_journal' => 'required|integer|min:1',
+            ],
+            'unlink' => ['link' => 'required|string'],
             'execution' => ['schedule' => 'required|string', 'date' => 'required|date_format:Y-m-d'],
             'cash', 'credit' => ['account' => 'required|integer|min:1'],
             'expectation' => [
@@ -74,12 +79,12 @@ final class PayableController extends Controller
         };
         $cmd = $request->validate([
             'source' => ['required', 'string', 'regex:/^[a-z][a-z0-9._:-]{0,99}$/D'],
-            'kind' => 'required|in:expectation,invoice,payment,observation,revision,confirmation,removal,release,cash,credit,schedule,execution,spending',
-            'cents' => in_array($request->input('kind'), ['cash', 'spending', 'confirmation', 'removal', 'release'], true) ? 'missing' : 'required|integer|min:1|max:999999999',
+            'kind' => 'required|in:expectation,invoice,payment,observation,revision,confirmation,removal,release,cash,credit,schedule,execution,receipt,unlink,spending',
+            'cents' => in_array($request->input('kind'), ['cash', 'spending', 'confirmation', 'removal', 'release', 'unlink'], true) ? 'missing' : 'required|integer|min:1|max:999999999',
         ] + $fields);
         $this->ensure(!array_diff_key($request->all(), $cmd) && is_int($cmd['cents'] ?? 0), 422);
 
-        foreach (['count', 'counterparty', 'account', 'checking', 'expense', 'liability', 'budget'] as $field) {
+        foreach (['native_group', 'native_journal', 'count', 'counterparty', 'account', 'checking', 'expense', 'liability', 'budget'] as $field) {
             $this->ensure(!isset($cmd[$field]) || is_int($cmd[$field]), 422);
         }
         if (isset($cmd['applications'])) {
@@ -96,6 +101,10 @@ final class PayableController extends Controller
                 return ['data' => $events[$source]];
             }
             $events = $this->active($events);
+            if ('unlink' === $cmd['kind']) {
+                $this->ensure('receipt' === ($events[$cmd['link']]['kind'] ?? null), 409);
+                unset($events[$cmd['link']]);
+            }
             $this->verifyJournals($group, $events);
             if (isset($cmd['replaces'])) {
                 $old = $events[$cmd['replaces']] ?? null;
@@ -108,7 +117,8 @@ final class PayableController extends Controller
             $receipt = match ($cmd['kind']) {
                 'spending' => $this->registerSpending($group, $events, $cmd),
                 'schedule' => $this->schedule($group, $cmd),
-                'execution' => $this->execution($group, $events, $cmd),
+                'unlink' => [],
+                'execution', 'receipt' => $this->execution($group, $events, $cmd),
                 'cash', 'credit' => $this->registerAccount($group, $events, $cmd),
                 'expectation' => $this->expectation($group, $cmd),
                 'invoice' => $this->invoice($group, $events, $cmd),
@@ -210,11 +220,21 @@ final class PayableController extends Controller
     private function execution(UserGroup $group, array $events, array $cmd): array
     {
         $plan = $events[$cmd['schedule']] ?? null;
-        $this->ensure('schedule' === ($plan['kind'] ?? null) && $cmd['cents'] === $plan['cents'], 422);
+        $link = 'receipt' === $cmd['kind'];
+        $due = $cmd['due'] ?? $cmd['date'];
+        $this->ensure('schedule' === ($plan['kind'] ?? null), 422);
+        $this->ensure($link ? 'deposit' === $plan['posting'] : $cmd['cents'] === $plan['cents'], 422);
         $this->ensure($this->schedule($group, $plan) === ['currency' => $plan['currency'], 'posting' => $plan['posting']], 409);
-        $this->ensure(in_array($cmd['date'], iterator_to_array($this->dates($plan, CarbonImmutable::parse($cmd['date']))), true), 422);
+        $this->ensure(in_array($due, iterator_to_array($this->dates($plan, CarbonImmutable::parse($due))), true), 422);
         foreach ($events as $event) {
-            $this->ensure(($event['schedule'] ?? null) !== $cmd['schedule'] || $event['date'] !== $cmd['date'], 409);
+            $this->ensure(($event['schedule'] ?? null) !== $cmd['schedule'] || ($event['due'] ?? $event['date']) !== $due, 409);
+        }
+        if ($link) {
+            $this->ensure(!in_array($cmd['native_journal'], array_column($events, 'journal_id'), true), 409);
+            $receipt = ['journal_id' => $cmd['native_journal'], 'group_id' => $cmd['native_group']];
+            $this->verifyJournals($group, [$cmd['schedule'] => $plan, $cmd['source'] => $cmd + $receipt]);
+
+            return $receipt;
         }
         [$from, $to] = $this->accounts($plan);
 
@@ -308,7 +328,7 @@ final class PayableController extends Controller
             $journal = $journals->first();
             $this->ensure($journal->id === $event['journal_id'] && $journal->date->toDateString() === $event['date'], 409);
             $invoice = 'invoice' === $event['kind'];
-            if ('execution' === $event['kind']) {
+            if (in_array($event['kind'], ['execution', 'receipt'], true)) {
                 $plan = $events[$event['schedule']];
                 [$from, $to] = $this->accounts($plan);
             } else {
@@ -334,7 +354,7 @@ final class PayableController extends Controller
 
     private function active(array $events): array
     {
-        return array_diff_key($events, array_flip(array_column($events, 'replaces')));
+        return array_diff_key($events, array_flip(array_column($events, 'replaces')), array_flip(array_column($events, 'link')));
     }
 
     // Fold receipts in insertion order. Never infer a new claim from changed facts.
@@ -510,8 +530,8 @@ final class PayableController extends Controller
             $cash = $cardDebt = $limit = 0;
             $occurrences = $income = $executed = $spending = [];
             foreach ($events as $event) {
-                if ('execution' === $event['kind'] && $event['date'] <= $day) {
-                    $executed[$event['schedule']][$event['date']] = true;
+                if (in_array($event['kind'], ['execution', 'receipt'], true) && $event['date'] <= $day) {
+                    $executed[$event['schedule']][$event['due'] ?? $event['date']] = true;
                 }
             }
             $checking = $debts = [];
