@@ -20,6 +20,16 @@ final class FinancialController extends Controller
 
     private function household(Request $request): UserGroup
     {
+        // Validate the expectation before native membership lookup casts it to int.
+        if ($request->has('user_group_id')) {
+            $id = $request->input('user_group_id');
+            $valid = $request->isMethod('GET')
+                ? is_string($id) && (string) (int) $id === $id && (int) $id > 0
+                : !$request->query->has('user_group_id') && is_int($id) && $id > 0;
+            if (!$valid) {
+                throw ValidationException::withMessages(['user_group_id' => 'Expected a positive group ID.']);
+            }
+        }
         $group = $this->validateUserGroup($request);
         if ($group->id !== (int) $request->user()->user_group_id) {
             throw new AuthorizationException();
@@ -46,7 +56,7 @@ final class FinancialController extends Controller
         }
         $input['commands'] = $request->input('commands');
 
-        return response()->json(Batch::commit($group, $input))->header('Cache-Control', 'no-store');
+        return response()->json(['user_group_id' => (int) $group->id] + Batch::commit($group, $input))->header('Cache-Control', 'no-store');
     }
 
     public function snapshot(Request $request): JsonResponse
@@ -58,6 +68,6 @@ final class FinancialController extends Controller
             'revision' => 'sometimes|required|integer|min:0',
         ]);
 
-        return response()->json(Snapshot::read($group, $this->primaryCurrency, $input))->header('Cache-Control', 'no-store');
+        return response()->json(['user_group_id' => (int) $group->id] + Snapshot::read($group, $this->primaryCurrency, $input))->header('Cache-Control', 'no-store');
     }
 }

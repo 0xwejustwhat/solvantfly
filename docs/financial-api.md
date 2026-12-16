@@ -2,6 +2,8 @@
 
 Synthetic use only. Based on Firefly III 6.7.20. No separate ledger or bank connection. PostgreSQL required for history; the new endpoints do not support SQLite. Use Firefly's Passport bearer token for an owner or full member in the active default group. Send `Accept: application/json` and `Content-Type: application/json`. Use the native API for accounts, transaction details, budgets and limits.
 
+Bind clients to their expected active group using `user_group_id` (positive decimal query parameter for reads, positive JSON integer in the body only for writes). If omitted the authenticated default applies. Verify the integer `user_group_id` in every snapshot and batch receipt, including replays. The expectation never grants access or switches the active group.
+
 ## Initialize and read
 
 Use `BASE` ending in `/api/v1` on a trusted HTTPS host and a protected curl config `$AUTH` containing the authorization header. Disable shell tracing. Do not put tokens in URLs. Use a fresh request ID for each new action and reuse the exact payload on uncertain delivery.
