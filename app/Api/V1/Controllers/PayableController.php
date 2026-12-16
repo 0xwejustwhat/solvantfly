@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace FireflyIII\Api\V1\Controllers;
 
 use Carbon\CarbonImmutable;
+use FireflyIII\Enums\AutoBudgetType;
+use FireflyIII\Repositories\Budget\OperationsRepositoryInterface;
 use FireflyIII\Api\V1\Requests\Models\Transaction\StoreRequest;
 use FireflyIII\Repositories\TransactionGroup\TransactionGroupRepositoryInterface;
 use FireflyIII\Enums\AccountTypeEnum;
@@ -42,6 +44,14 @@ final class PayableController extends Controller
     {
         $group = $this->validateUserGroup($request);
         $fields = match ($request->input('kind')) {
+            'spending' => ['budget' => 'required|integer|min:1', 'due' => 'required|date_format:Y-m-d'],
+            'schedule' => [
+                'checking' => 'required|integer|min:1', 'counterparty' => 'required|integer|min:1',
+                'due' => 'required|date_format:Y-m-d', 'cadence' => 'required|in:monthly,fortnightly',
+                'count' => 'sometimes|required|integer|min:1|max:1200',
+            ],
+            'execution' => ['schedule' => 'required|string', 'date' => 'required|date_format:Y-m-d'],
+            'cash', 'credit' => ['account' => 'required|integer|min:1'],
             'expectation' => [
                 'due' => 'required|date_format:Y-m-d',
                 'checking' => 'required|integer|min:1',
@@ -61,12 +71,12 @@ final class PayableController extends Controller
         };
         $cmd = $request->validate([
             'source' => ['required', 'string', 'regex:/^[a-z][a-z0-9._:-]{0,99}$/D'],
-            'kind' => 'required|in:expectation,invoice,payment,observation',
-            'cents' => 'required|integer|min:1|max:999999999',
+            'kind' => 'required|in:expectation,invoice,payment,observation,cash,credit,schedule,execution,spending',
+            'cents' => in_array($request->input('kind'), ['cash', 'spending'], true) ? 'missing' : 'required|integer|min:1|max:999999999',
         ] + $fields);
-        $this->ensure(!array_diff_key($request->all(), $cmd) && is_int($cmd['cents']), 422);
+        $this->ensure(!array_diff_key($request->all(), $cmd) && is_int($cmd['cents'] ?? 0), 422);
 
-        foreach (['checking', 'expense', 'liability', 'budget'] as $field) {
+        foreach (['count', 'counterparty', 'account', 'checking', 'expense', 'liability', 'budget'] as $field) {
             $this->ensure(!isset($cmd[$field]) || is_int($cmd[$field]), 422);
         }
         if (isset($cmd['applications'])) {
@@ -78,7 +88,7 @@ final class PayableController extends Controller
             $events = $this->events($group);
             $source = $cmd['source'];
             if (isset($events[$source])) {
-                $this->ensure($cmd === array_diff_key($events[$source], array_flip(['currency', 'journal_id', 'group_id', 'matched', 'candidates'])), 409);
+                $this->ensure($cmd === array_diff_key($events[$source], array_flip(['currency', 'journal_id', 'group_id', 'matched', 'candidates', 'posting'])), 409);
 
                 return ['data' => $events[$source]];
             }
@@ -93,6 +103,10 @@ final class PayableController extends Controller
                 $this->repository($group)->destroy($native);
             }
             $receipt = match ($cmd['kind']) {
+                'spending' => $this->registerSpending($group, $events, $cmd),
+                'schedule' => $this->schedule($group, $cmd),
+                'execution' => $this->execution($group, $events, $cmd),
+                'cash', 'credit' => $this->registerAccount($group, $events, $cmd),
                 'expectation' => $this->expectation($group, $cmd),
                 'invoice' => $this->invoice($group, $events, $cmd),
                 'observation' => $this->observe($group, $events, $cmd),
@@ -106,6 +120,129 @@ final class PayableController extends Controller
 
             return ['data' => $cmd + $receipt];
         });
+    }
+
+    private function weeklyBudget(UserGroup $group, array $cmd): array
+    {
+        $budget = $group->budgets()->find($cmd['budget']);
+        $rule = $budget?->autoBudgets()->first();
+        $this->ensure($budget?->active && $rule && 'weekly' === $rule->period
+            && (int) $rule->auto_budget_type === AutoBudgetType::AUTO_BUDGET_RESET->value
+            && $rule->transaction_currency_id === $this->primaryCurrency->id && 2 === $this->primaryCurrency->decimal_places
+            && CarbonImmutable::parse($cmd['due'])->isMonday(), 422);
+
+        return [$budget, (int) bcmul((string) $rule->amount, '100', 0)];
+    }
+
+    private function spending(UserGroup $group, array $plan, string $day, CarbonImmutable $end): array
+    {
+        [$budget, $amount] = $this->weeklyBudget($group, $plan);
+        $ops = app(OperationsRepositoryInterface::class);
+        $ops->setUser(auth()->user());
+        $ops->setUserGroup($group);
+        $today = CarbonImmutable::parse($day);
+        $start = max(CarbonImmutable::parse($plan['due']), $today->startOfWeek(1));
+        $rows = [];
+        for (; $start->addDays(6) <= $end; $start = $start->addWeek()) {
+            $spent = 0;
+            if ($start <= $today) {
+                $totals = $ops->sumExpenses($start->toMutable(), $today->endOfDay()->toMutable(), null, collect([$budget]), $this->primaryCurrency);
+                foreach ($totals as $total) {
+                    $spent -= (int) bcmul((string) $total['sum'], '100', 0);
+                }
+            }
+            $rows[] = ['budget' => $budget->id, 'due' => $start->addDays(6)->toDateString(),
+                'limit_cents' => $amount, 'spent_cents' => $spent, 'remaining_cents' => max(0, $amount - $spent)];
+        }
+
+        return $rows;
+    }
+
+    private function registerSpending(UserGroup $group, array $events, array $cmd): array
+    {
+        $this->weeklyBudget($group, $cmd);
+        $this->ensure(!in_array($cmd['budget'], array_column($events, 'budget'), true), 409);
+
+        return ['currency' => $this->primaryCurrency->code];
+    }
+
+    private function schedule(UserGroup $group, array $cmd): array
+    {
+        $this->asset($group, $cmd['checking'], false);
+        $other = $group->accounts()->find($cmd['counterparty']);
+        $this->ensure($other && $other->active, 422);
+        $type = match ($other->accountType->type) {
+            AccountTypeEnum::REVENUE->value => 'deposit',
+            AccountTypeEnum::EXPENSE->value, AccountTypeEnum::DEBT->value => 'withdrawal',
+            AccountTypeEnum::ASSET->value => 'transfer',
+            default => null,
+        };
+        $this->ensure(null !== $type, 422);
+        if ('transfer' === $type) {
+            $this->asset($group, $other->id, true);
+        }
+        if (AccountTypeEnum::DEBT->value === $other->accountType->type) {
+            $repo = app(AccountRepositoryInterface::class);
+            $repo->setUser(auth()->user());
+            $repo->setUserGroup($group);
+            $this->ensure($repo->getAccountCurrency($other)?->id === $this->primaryCurrency->id, 422);
+        }
+
+        return ['currency' => $this->primaryCurrency->code, 'posting' => $type];
+    }
+
+    private function dates(array $plan, CarbonImmutable $end): \Generator
+    {
+        $first = CarbonImmutable::parse($plan['due']);
+        for ($i = 0; $i < ($plan['count'] ?? PHP_INT_MAX); ++$i) {
+            $due = 'fortnightly' === ($plan['cadence'] ?? null) ? $first->addDays(14 * $i) : $first->addMonthsNoOverflow($i);
+            if ($due > $end) {
+                break;
+            }
+            yield $due->toDateString();
+        }
+    }
+
+    private function execution(UserGroup $group, array $events, array $cmd): array
+    {
+        $plan = $events[$cmd['schedule']] ?? null;
+        $this->ensure('schedule' === ($plan['kind'] ?? null) && $cmd['cents'] === $plan['cents'], 422);
+        $this->ensure($this->schedule($group, $plan) === ['currency' => $plan['currency'], 'posting' => $plan['posting']], 409);
+        $this->ensure(in_array($cmd['date'], iterator_to_array($this->dates($plan, CarbonImmutable::parse($cmd['date']))), true), 422);
+        foreach ($events as $event) {
+            $this->ensure(($event['schedule'] ?? null) !== $cmd['schedule'] || $event['date'] !== $cmd['date'], 409);
+        }
+        [$from, $to] = $this->accounts($plan);
+
+        return $this->storeJournal($group, [
+            'type' => $plan['posting'], 'date' => $cmd['date'], 'currency_code' => $plan['currency'],
+            'amount' => bcdiv((string) $cmd['cents'], '100', 2), 'source_id' => $from, 'destination_id' => $to,
+            'description' => $cmd['schedule'].' '.$cmd['date'], 'external_id' => $cmd['source'],
+        ]);
+    }
+
+    private function accounts(array $plan): array
+    {
+        return 'deposit' === $plan['posting'] ? [$plan['counterparty'], $plan['checking']] : [$plan['checking'], $plan['counterparty']];
+    }
+
+    private function asset(UserGroup $group, int $id, bool $card): void
+    {
+        $repo = app(AccountRepositoryInterface::class);
+        $repo->setUser(auth()->user());
+        $repo->setUserGroup($group);
+        $account = $group->accounts()->find($id);
+        $this->ensure($account && $account->active && AccountTypeEnum::ASSET->value === $account->accountType->type
+            && $this->primaryCurrency->decimal_places === 2 && $repo->getAccountCurrency($account)?->id === $this->primaryCurrency->id
+            && ('ccAsset' === $repo->getMetaValue($account, 'account_role')) === $card, 422);
+    }
+
+    private function registerAccount(UserGroup $group, array $events, array $cmd): array
+    {
+        $this->asset($group, $cmd['account'], 'credit' === $cmd['kind']);
+        $this->ensure(!in_array($cmd['account'], array_column($events, 'account'), true), 409);
+
+        return ['currency' => $this->primaryCurrency->code];
     }
 
     private function expectation(UserGroup $group, array $cmd): array
@@ -167,14 +304,21 @@ final class PayableController extends Controller
             $journal = $journals->first();
             $this->ensure($journal->id === $event['journal_id'] && $journal->date->toDateString() === $event['date'], 409);
             $invoice = 'invoice' === $event['kind'];
-            $bill = $invoice ? $event : $events[array_key_first($event['applications'])];
-            $plan = $events[$bill['expectation']];
+            if ('execution' === $event['kind']) {
+                $plan = $events[$event['schedule']];
+                [$from, $to] = $this->accounts($plan);
+            } else {
+                $bill = $invoice ? $event : $events[array_key_first($event['applications'])];
+                $plan = $events[$bill['expectation']];
+                $from = $plan[$invoice ? 'liability' : 'checking'];
+                $to = $plan[$invoice ? 'expense' : 'liability'];
+            }
             $this->ensure($journal->budgets->modelKeys() === ($invoice ? [$plan['budget']] : []), 409);
             $legs = $journal->transactions;
             $this->ensure(2 === $legs->count(), 409);
             $expected = [
-                $plan[$invoice ? 'liability' : 'checking'] => -$event['cents'],
-                $plan[$invoice ? 'expense' : 'liability'] => $event['cents'],
+                $from => -$event['cents'],
+                $to => $event['cents'],
             ];
             foreach ($expected as $id => $cents) {
                 $leg = $legs->firstWhere('account_id', $id);
@@ -249,6 +393,12 @@ final class PayableController extends Controller
             $row['budget_id'] = $plan['budget'];
             $row['due_date'] = $cmd['due'];
         }
+
+        return $this->storeJournal($group, $row);
+    }
+
+    private function storeJournal(UserGroup $group, array $row): array
+    {
         // Use the native API normalizer, not client-supplied journal fields.
         $input = StoreRequest::create('/', 'POST', ['transactions' => [$row], 'apply_rules' => false, 'fire_webhooks' => false]);
         $repo = $this->repository($group);
@@ -288,32 +438,63 @@ final class PayableController extends Controller
                 }
             }
             $end = CarbonImmutable::parse($day)->addDays(89);
-            $occurrences = [];
+            $cash = $cardDebt = $limit = 0;
+            $occurrences = $income = $executed = $spending = [];
+            foreach ($events as $event) {
+                if ('execution' === $event['kind'] && $event['date'] <= $day) {
+                    $executed[$event['schedule']][$event['date']] = true;
+                }
+            }
             $checking = $debts = [];
             foreach ($events as $key => $plan) {
+                if ('spending' === $plan['kind']) {
+                    array_push($spending, ...$this->spending($group, $plan, $day, $end));
+                }
+                if ('cash' === $plan['kind']) {
+                    $cash += $this->balance($group, $plan['account'], $day);
+                }
+                if ('credit' === $plan['kind']) {
+                    $cardDebt -= $this->balance($group, $plan['account'], $day);
+                    $limit += $plan['cents'];
+                }
+                if ('schedule' === $plan['kind']) {
+                    $checking[$plan['checking']] ??= $this->balance($group, $plan['checking'], $day);
+                    foreach ($this->dates($plan, $end) as $due) {
+                        if (isset($executed[$key][$due])) {
+                            continue;
+                        }
+                        $row = ['schedule' => $key, 'due' => $due];
+                        if ('deposit' === $plan['posting']) {
+                            $income[] = $row + ['cents' => $plan['cents']];
+                        } else {
+                            $occurrences[] = $row + ['remaining_cents' => $plan['cents']];
+                        }
+                    }
+                }
                 if ('expectation' !== $plan['kind']) {
                     continue;
                 }
                 $checking[$plan['checking']] ??= $this->balance($group, $plan['checking'], $day);
                 $debts[$plan['liability']] ??= -$this->balance($group, $plan['liability'], $day);
-                $first = CarbonImmutable::parse($plan['due']);
-                for ($i = 0; ($due = $first->addMonthsNoOverflow($i)) <= $end; ++$i) {
+                foreach ($this->dates($plan, $end) as $due) {
                     $left = $plan['cents'];
                     $source = null;
                     foreach ($events as $event) {
-                        if (($event['expectation'] ?? null) === $key && $event['due'] === $due->toDateString() && $event['date'] <= $day) {
+                        if (($event['expectation'] ?? null) === $key && $event['due'] === $due && $event['date'] <= $day) {
                             $left = $this->remaining($event, $events, $day);
                             $source = $event['source'];
                         }
                     }
                     if ($left > 0) {
-                        $occurrences[] = ['expectation' => $key, 'invoice' => $source, 'due' => $due->toDateString(), 'remaining_cents' => $left];
+                        $occurrences[] = ['expectation' => $key, 'invoice' => $source, 'due' => $due, 'remaining_cents' => $left];
                     }
                 }
             }
 
             return ['data' => [
                 'as_of' => $day, 'checking_cents' => array_sum($checking), 'debt_cents' => array_sum($debts),
+                'cash_cents' => $cash, 'card_debt_cents' => $cardDebt, 'available_credit_cents' => $limit - $cardDebt,
+                'income' => $income, 'spending' => $spending,
                 'occurrences' => $occurrences, 'events' => array_values($history), 'unresolved' => $unresolved,
             ]];
         });

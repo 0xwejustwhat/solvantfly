@@ -27,3 +27,21 @@ Send one JSON object per request. Examples in order (replace numeric IDs with yo
 ## GET /api/v1/payables?as_of=2026-01-12
 
 Read-only `data`: `as_of`, `checking_cents` and `debt_cents` (positive owed) from native legs through that day across distinct configured accounts, `occurrences` (expectation ID, invoice ID or null, due, remaining_cents), `events` (all receipts including superseded events), `unresolved` (observation IDs). Includes overdue and open items through day +89 inclusive, not zero balances. Do not add liability balance to open invoices: they describe the same debt. This is a date cut of current corrected facts, not a stored historical forecast. History and review status are not date-filtered. Intended for small ledgers; no pagination, mixed currency, or concurrent external journal editing support. Rolling back the migration drops application history without undoing native postings.
+
+## Additional registration and scheduled posting commands
+
+Use the same routes, IDs, currency and source/retry rules. No additional migration. Examples (independent IDs):
+
+```jsonl
+{"source":"wallet","kind":"cash","account":5}
+{"source":"line","kind":"credit","account":6,"cents":200000}
+{"source":"weekly","kind":"spending","budget":7,"due":"2026-01-05"}
+{"source":"pay","kind":"schedule","checking":1,"counterparty":8,"due":"2026-01-02","cadence":"fortnightly","cents":90000}
+{"source":"receipt","kind":"execution","schedule":"pay","date":"2026-01-02","cents":90000}
+{"source":"repay","kind":"schedule","checking":1,"counterparty":9,"due":"2026-01-25","cadence":"monthly","count":3,"cents":6000}
+```
+
+* `cash` identifies a physical wallet represented by a non-card asset; `credit` identifies a `ccAsset` and its limit. Register once per account. Keep these separate from checking. The limit is informational, not enforced. Set opening balances through the native accounts API. Snapshot `cash_cents` is separate from checking; `card_debt_cents` is the negative of signed registered card balances; `available_credit_cents` is total registered limits minus that debt, without clamping. Missing registrations contribute zero. Checking includes each distinct checking ID from schedules and expectations once. `debt_cents` still covers **only** liability accounts named by expectations, not all financing.
+* `spending` registers an existing active weekly **reset** auto-budget. `due` here is the first Monday. Use a separate budget from invoice budgets. Snapshot `spending` lists unexpired weeks ending within the window, Sunday `due`, current rule `limit_cents`, native budget withdrawals through the cut (`spent_cents`) and nonnegative `remaining_cents`. No rollover. Does not create limits, run cron or honor per-week limit overrides. Assumes no advance postings, refunds, or foreign currencies. Changing the native rule affects later reads, including reads with earlier dates.
+* `schedule` records a fixed series, not a journal. `due` anchors `monthly` (month-end clipping) or `fortnightly` (14 days); optional integer `count` 1–1200, otherwise ongoing. Use a non-card asset for checking. `counterparty` determines receipt `posting`: revenue → deposit into checking; expense or Debt → withdrawal from checking; card asset → transfer from checking. Use distinct accounts for installment debt and invoice payables. Do not configure parallel native recurrences. This endpoint neither derives terms from account metadata nor stops payments based on account balances.
+* `execution` confirms one exact scheduled date and amount, atomically posting a native unbudgeted journal and recording its IDs. Use one source per execution. Another source for an already executed date conflicts. No partial, shifted or replacement execution. Standalone native journals do not close schedules. Snapshot `income` contains open deposits (`schedule`, `due`, `cents`); `occurrences` additionally contains open scheduled debits (`schedule`, `due`, `remaining_cents`). Both include missed dates and run through day +89. Executions after the cut do not consume earlier rows. Arrays are not necessarily date sorted. This API reports records and open amounts, not future account balances.
