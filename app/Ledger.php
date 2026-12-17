@@ -20,9 +20,9 @@ final class Ledger
     public function handle(Request $r, $next)
     {
         $key=$r->header('Idempotency-Key');
-        if (!$key && !$r->is('api/v1/expectations')) return $next($r);
+        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
         $this->check(\Illuminate\Support\Str::isUuid($key));
-        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations')) || ($r->isMethod('PUT') && $r->is('api/v1/bills/*')));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
         return DB::transaction(function () use ($r,$next,$key) {
             $h=$r->user()->user_group_id;
             DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
@@ -46,11 +46,11 @@ final class Ledger
                 $journals->reconcileById($opening->id);
                 $this->check($opening->transactions()->where('reconciled',true)->count()===2);
             }
-            if ($r->is('api/v1/bills','api/v1/bills/*')) {
-                $r->validate(['free_alternative'=>'nullable|date_format:Y-m-d|after:date']);
+            if (!$r->isMethod('DELETE') && $r->is('api/v1/bills','api/v1/bills/*')) {
+                $r->validate(['free_alternative'=>'nullable|date_format:Y-m-d|after:date','partial'=>'boolean','consequence'=>'nullable|string|max:500']);
                 $id=json_decode($res->getContent())->data->id;
                 $r->user()->userGroup->bills()->findOrFail($id);
-                DB::table('bill_sources')->updateOrInsert(['bill_id'=>$id],['account_id'=>$this->source($r),'free_alternative'=>$r->input('free_alternative')]);
+                DB::table('bill_sources')->updateOrInsert(['bill_id'=>$id],['account_id'=>$this->source($r),'free_alternative'=>$r->input('free_alternative'),'consequence'=>$r->input('consequence'),'partial'=>$r->boolean('partial')]);
             }
             $rev=$this->capture($r)['revision'];
             DB::table('ledger_receipts')->insert($scope+['fingerprint'=>$hash,'revision'=>$rev]);
@@ -68,10 +68,10 @@ final class Ledger
 
     public function expect(Request $r)
     {
-        $data=$r->validate(['name'=>'required|string|max:100','date'=>'required|date_format:Y-m-d','cents'=>'required|integer|min:1|max:99999999999','kind'=>'required|in:income,spending','id'=>'nullable|integer']);
+        $data=$r->validate(['name'=>'required|string|max:100','date'=>'required|date_format:Y-m-d','cents'=>'required|integer|min:1|max:99999999999','repeat'=>'in:once,weekly,biweekly,monthly','end'=>'nullable|date_format:Y-m-d|after_or_equal:date','kind'=>'required|in:income,spending','id'=>'nullable|integer']);
         $account=$this->source($r);
         if ($data['kind']==='income') {
-            $row=['name'=>$data['name'],'due'=>$data['date'],'cents'=>$data['cents'],'account_id'=>$account];
+            $row=['repeat'=>$data['repeat']??'once','end_date'=>$data['end']??null,'name'=>$data['name'],'due'=>$data['date'],'cents'=>$data['cents'],'account_id'=>$account];
             $q=DB::table('expected_deposits');
             if (isset($data['id'])) $this->check($q->where('account_id',$account)->where('id',$data['id'])->update($row)===1);
             else $q->insert($row);
@@ -82,7 +82,7 @@ final class Ledger
             $this->check(!$r->user()->userGroup->budgets()->where('name',$data['name'])->exists());
             $budget=$budgets->store(['name'=>$data['name']]);
             $day=Carbon::parse($data['date']);
-            $limit=$limits->store(['budget_id'=>$budget->id,'currency_code'=>'USD','amount'=>bcdiv($data['cents'],'100',2),'start_date'=>$day,'end_date'=>$day->copy()->endOfDay()]);
+            $limit=$limits->store(['budget_id'=>$budget->id,'currency_code'=>'USD','amount'=>bcdiv($data['cents'],'100',2),'start_date'=>$day,'end_date'=>Carbon::parse($data['end']??$data['date'])->endOfDay()]);
             DB::table('limit_sources')->insert(['limit_id'=>$limit->id,'account_id'=>$account]);
         }
         return response()->json(['ok'=>true]);
@@ -120,11 +120,14 @@ final class Ledger
         }
         foreach ($g->bills()->orderBy('id')->get() as $b) {
             $source=DB::table('bill_sources')->where('bill_id',$b->id)->first();
-            $bills[]=['id'=>$b->id,'name'=>$b->name,'date'=>$b->date->toDateString(),'end'=>$b->end_date?->toDateString(),'active'=>(bool)$b->active,'repeat'=>$b->repeat_freq,'currency'=>$b->transactionCurrency->code,'min'=>(int)bcmul($b->amount_min,'100',0),'max'=>(int)bcmul($b->amount_max,'100',0),'account'=>$source?->account_id,'free'=>$source?->free_alternative];
+            $bills[]=['id'=>$b->id,'name'=>$b->name,'date'=>$b->date->toDateString(),'end'=>$b->end_date?->toDateString(),'active'=>(bool)$b->active,'repeat'=>$b->repeat_freq,'currency'=>$b->transactionCurrency->code,'min'=>(int)bcmul($b->amount_min,'100',0),'max'=>(int)bcmul($b->amount_max,'100',0),'account'=>$source?->account_id,'skip'=>(int)$b->skip,'partial'=>(bool)$source?->partial,'consequence'=>$source?->consequence,'free'=>$source?->free_alternative];
         }
-        $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get();
+        $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get(['id','name','account_id','due','cents','repeat','end_date as end']);
         $household=$g->id;
         $data=compact('household','accounts','journals','limits','bills','income');
+        foreach ([Terms::class,Observations::class] as $extension) {
+            $data+=$extension::snapshot($g);
+        }
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
         DB::table('ledger_pins')->insertOrIgnore(compact('household','revision')+['body'=>json_encode($data)]);
