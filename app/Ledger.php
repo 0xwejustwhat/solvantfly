@@ -149,7 +149,7 @@ final class Ledger
         }
         $reconciliations=array_values($closing);
         $data=compact('reconciliations','household','accounts','journals','limits','bills','income');
-        foreach ([Terms::class,Observations::class] as $extension) {
+        foreach ([Terms::class,Observations::class,NativeSchedules::class] as $extension) {
             $data+=$extension::snapshot($g);
         }
         // One current statement per card. Transfers after its closing day reduce
