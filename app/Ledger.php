@@ -124,7 +124,25 @@ final class Ledger
         }
         $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get(['id','name','account_id','due','cents','repeat','end_date as end']);
         $household=$g->id;
-        $data=compact('household','accounts','journals','limits','bills','income');
+        // Reconciliations are per account. Capture each closing anchor so
+        // earlier evaluation dates never depend on a future reconciliation.
+        $positions=[];
+        $reconciliations=[];
+        $byDate=$journals;
+        usort($byDate,static fn($a,$b)=>[$a['date'],$a['id']] <=> [$b['date'],$b['id']]);
+        $closing=[];
+        foreach ($byDate as $entry) {
+            foreach ($entry['legs'] as $leg) {
+                $account=$leg['account'];
+                $positions[$account]=($positions[$account]??0)+$leg['cents'];
+                $key=$account.':'.$entry['date'];
+                if ($entry['reconciled'] || isset($closing[$key])) {
+                    $closing[$key]=['account'=>$account,'date'=>$entry['date'],'cents'=>$positions[$account]];
+                }
+            }
+        }
+        $reconciliations=array_values($closing);
+        $data=compact('reconciliations','household','accounts','journals','limits','bills','income');
         foreach ([Terms::class,Observations::class] as $extension) {
             $data+=$extension::snapshot($g);
         }
