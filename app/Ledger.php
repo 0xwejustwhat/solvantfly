@@ -167,9 +167,48 @@ final class Ledger
             }
             $data['statements'][$i]['remaining'] = $remaining;
         }
+        $data+=$this->settlements($data);
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
         DB::table('ledger_pins')->insertOrIgnore(compact('household','revision')+['body'=>json_encode($data)]);
         return $data;
+    }
+
+    private function settlements(array $data): array
+    {
+        $bills=array_column($data['bills'],null,'id');
+        $remaining=$linked=$review=[];
+        foreach ($data['cycles'] as $c) {
+            $remaining[$c['bill']][$c['date']]=$c['cancelled'] ? 0 : $c['cents'];
+        }
+        foreach ($data['allocations'] as $a) {
+            $linked[$a['journal']]=true;
+            $id=$a['bill'];
+            $day=$a['date'];
+            $remaining[$id][$day]=max(0,($remaining[$id][$day] ?? $bills[$id]['max'])-$a['cents']);
+        }
+        foreach ($data['journals'] as $j) {
+            $id=$j['bill'];
+            if (!$id || isset($linked[$j['id']]) || empty($bills[$id]['active']) || $j['type']!=='Withdrawal') continue;
+            $b=$bills[$id];
+            $day=$b['date'];
+            // A native link names a bill, not a cycle. Only infer a unique occurrence.
+            $anchor=\Carbon\CarbonImmutable::parse($day,'UTC');
+            $step=1+$b['skip'];
+            $next=match ($b['repeat']) {
+                'weekly'=>$anchor->addWeeks($step),
+                'monthly','quarterly','half-year','yearly'=>$anchor->addMonthsNoOverflow($step*['monthly'=>1,'quarterly'=>3,'half-year'=>6,'yearly'=>12][$b['repeat']]),
+                default=>null,
+            };
+            $amount=-min(array_column($j['legs'],'cents'));
+            $due=$remaining[$id][$day] ?? $b['max'];
+            if (!$next || !$b['end'] || $b['end'] >= $next->toDateString() || $b['end'] < $day
+                || $j['currency']!==$b['currency'] || $amount<=0 || $amount>$due) {
+                $review[]=['journal'=>$j['id'],'bill'=>$id,'date'=>$j['date'],'cents'=>$amount];
+                continue;
+            }
+            $remaining[$id][$day]=$due-$amount;
+        }
+        return ['bill_remaining'=>(object)$remaining,'bill_review'=>$review];
     }
 }
