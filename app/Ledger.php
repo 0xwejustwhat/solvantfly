@@ -125,7 +125,7 @@ final class Ledger
         $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get(['id','name','account_id','due','cents','repeat','end_date as end']);
         $household=$g->id;
         $data=compact('household','accounts','journals','limits','bills','income');
-        foreach ([Terms::class,Observations::class] as $extension) {
+        foreach ([Terms::class,Observations::class,NativeSchedules::class] as $extension) {
             $data+=$extension::snapshot($g);
         }
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
