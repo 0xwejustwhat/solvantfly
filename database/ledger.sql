@@ -1,0 +1,5 @@
+create table ledger_pins (household bigint, revision text, body json, primary key(household,revision));
+create table ledger_receipts (household bigint, request_id uuid, fingerprint text not null, revision text not null, primary key(household,request_id));
+create table expected_deposits (id bigserial primary key, account_id bigint not null references accounts(id), name text not null, due date not null, cents bigint not null check(cents>0));
+create table bill_sources (bill_id bigint primary key references bills(id), account_id bigint not null references accounts(id), free_alternative date);
+create table limit_sources (limit_id bigint primary key references budget_limits(id), account_id bigint not null references accounts(id));

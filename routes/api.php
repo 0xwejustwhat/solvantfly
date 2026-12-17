@@ -26,6 +26,9 @@ use FireflyIII\Api\V1\Controllers\System\CronController;
 use FireflyIII\Api\V1\Controllers\System\ReleaseNotesController;
 use Illuminate\Support\Facades\Route;
 
+Route::get('v1/ledger', [\FireflyIII\Ledger::class, 'read']);
+Route::post('v1/expectations', [\FireflyIII\Ledger::class, 'expect']);
+
 /*
  * ____    ____  __     .______        ______    __    __  .___________. _______     _______.
  * \   \  /   / /_ |    |   _  \      /  __  \  |  |  |  | |           ||   ____|   /       |

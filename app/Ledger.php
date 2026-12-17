@@ -1,0 +1,123 @@
+<?php
+namespace FireflyIII;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use FireflyIII\Repositories\Budget\BudgetRepositoryInterface;
+use FireflyIII\Repositories\Budget\BudgetLimitRepositoryInterface;
+use Carbon\Carbon;
+
+final class Ledger
+{
+    private function check($ok, $why='Invalid ledger request', $status=422): void
+    {
+        if (!$ok) throw ValidationException::withMessages(['ledger'=>[$why]])->status($status);
+    }
+
+    // Opt in on ordinary resource writes. The native controller, including
+    // its validation and event handling, runs inside the receipt transaction.
+    public function handle(Request $r, $next)
+    {
+        $key=$r->header('Idempotency-Key');
+        if (!$key && !$r->is('api/v1/expectations')) return $next($r);
+        $this->check(\Illuminate\Support\Str::isUuid($key));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations')) || ($r->isMethod('PUT') && $r->is('api/v1/bills/*')));
+        return DB::transaction(function () use ($r,$next,$key) {
+            $h=$r->user()->user_group_id;
+            DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
+            $scope=['household'=>$h,'request_id'=>$key];
+            $hash=hash('sha256',json_encode([$r->method(),$r->getRequestUri(),$r->getContent(),$r->header('If-Match')]));
+            $receipt=DB::table('ledger_receipts')->where($scope)->first();
+            if ($receipt) {
+                $this->check($receipt->fingerprint===$hash,'Different retry',409);
+                return response()->json(['revision'=>$receipt->revision]);
+            }
+            $this->check($this->capture($r)['revision']===$r->header('If-Match'),'Records changed',409);
+            $res=$next($r);
+            $this->check($res->isSuccessful(),'Save refused');
+            if ($r->is('api/v1/bills','api/v1/bills/*')) {
+                $r->validate(['free_alternative'=>'nullable|date_format:Y-m-d|after:date']);
+                $id=json_decode($res->getContent())->data->id;
+                $r->user()->userGroup->bills()->findOrFail($id);
+                DB::table('bill_sources')->updateOrInsert(['bill_id'=>$id],['account_id'=>$this->source($r),'free_alternative'=>$r->input('free_alternative')]);
+            }
+            $rev=$this->capture($r)['revision'];
+            DB::table('ledger_receipts')->insert($scope+['fingerprint'=>$hash,'revision'=>$rev]);
+            return response()->json(['revision'=>$rev]);
+        });
+    }
+
+    private function source(Request $r): int
+    {
+        $r->validate(['account_id'=>'required|integer']);
+        $a=$r->user()->userGroup->accounts()->findOrFail($r->input('account_id'));
+        $this->check($a->accountType->type==='Asset account');
+        return $a->id;
+    }
+
+    public function expect(Request $r)
+    {
+        $data=$r->validate(['name'=>'required|string|max:100','date'=>'required|date_format:Y-m-d','cents'=>'required|integer|min:1|max:99999999999','kind'=>'required|in:income,spending','id'=>'nullable|integer']);
+        $account=$this->source($r);
+        if ($data['kind']==='income') {
+            $row=['name'=>$data['name'],'due'=>$data['date'],'cents'=>$data['cents'],'account_id'=>$account];
+            $q=DB::table('expected_deposits');
+            if (isset($data['id'])) $this->check($q->where('account_id',$account)->where('id',$data['id'])->update($row)===1);
+            else $q->insert($row);
+        } else {
+            $budgets=app(BudgetRepositoryInterface::class);
+            $limits=app(BudgetLimitRepositoryInterface::class);
+            foreach ([$budgets,$limits] as $repo) $repo->setUser($r->user());
+            $this->check(!$r->user()->userGroup->budgets()->where('name',$data['name'])->exists());
+            $budget=$budgets->store(['name'=>$data['name']]);
+            $day=Carbon::parse($data['date']);
+            $limit=$limits->store(['budget_id'=>$budget->id,'currency_code'=>'USD','amount'=>bcdiv($data['cents'],'100',2),'start_date'=>$day,'end_date'=>$day->copy()->endOfDay()]);
+            DB::table('limit_sources')->insert(['limit_id'=>$limit->id,'account_id'=>$account]);
+        }
+        return response()->json(['ok'=>true]);
+    }
+
+    public function read(Request $r)
+    {
+        return DB::transaction(function () use ($r) {
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            if ($r->filled('revision')) {
+                $body=DB::table('ledger_pins')->where(['household'=>$r->user()->user_group_id,'revision'=>$r->query('revision')])->value('body');
+                $this->check($body,'Unknown revision',404);
+                return response()->json(json_decode($body));
+            }
+            return response()->json($this->capture($r));
+        });
+    }
+
+    private function capture(Request $r): array
+    {
+        $g=$r->user()->userGroup;
+        $accounts=$journals=$limits=$bills=[];
+        foreach ($g->accounts()->orderBy('id')->get() as $a) {
+            $accounts[]=['id'=>$a->id,'name'=>$a->name,'type'=>$a->accountType->type,'role'=>$a->accountMeta->firstWhere('name','account_role')?->data];
+        }
+        foreach ($g->transactionJournals()->orderBy('id')->get() as $j) {
+            $legs=[];
+            foreach ($j->transactions()->orderBy('id')->get() as $t) $legs[]=['account'=>$t->account_id,'cents'=>(int)bcmul($t->amount,'100',0)];
+            $journals[]=['id'=>$j->id,'group'=>$j->transaction_group_id,'type'=>$j->transactionType->type,'date'=>$j->date->toDateString(),'name'=>$j->description,'currency'=>$j->transactionCurrency->code,'legs'=>$legs,'budgets'=>$j->budgets->modelKeys(),'bill'=>$j->bill_id];
+        }
+        foreach ($g->budgets()->orderBy('id')->get() as $b) {
+            foreach ($b->budgetlimits()->orderBy('id')->get() as $l) {
+                $limits[]=['id'=>$l->id,'budget'=>$b->id,'name'=>$b->name,'start'=>$l->start_date->toDateString(),'end'=>$l->end_date->toDateString(),'cents'=>(int)bcmul($l->amount,'100',0),'currency'=>$l->transactionCurrency->code,'account'=>DB::table('limit_sources')->where('limit_id',$l->id)->value('account_id')];
+            }
+        }
+        foreach ($g->bills()->orderBy('id')->get() as $b) {
+            $source=DB::table('bill_sources')->where('bill_id',$b->id)->first();
+            $bills[]=['id'=>$b->id,'name'=>$b->name,'date'=>$b->date->toDateString(),'end'=>$b->end_date?->toDateString(),'active'=>(bool)$b->active,'repeat'=>$b->repeat_freq,'currency'=>$b->transactionCurrency->code,'min'=>(int)bcmul($b->amount_min,'100',0),'max'=>(int)bcmul($b->amount_max,'100',0),'account'=>$source?->account_id,'free'=>$source?->free_alternative];
+        }
+        $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get();
+        $household=$g->id;
+        $data=compact('household','accounts','journals','limits','bills','income');
+        $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
+        $data['revision']=$revision;
+        DB::table('ledger_pins')->insertOrIgnore(compact('household','revision')+['body'=>json_encode($data)]);
+        return $data;
+    }
+}
