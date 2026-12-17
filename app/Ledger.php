@@ -36,6 +36,16 @@ final class Ledger
             $this->check($this->capture($r)['revision']===$r->header('If-Match'),'Records changed',409);
             $res=$next($r);
             $this->check($res->isSuccessful(),'Save refused');
+            if ($r->is('api/v1/accounts') && $r->boolean('reconcile_opening')) {
+                $account=$r->user()->userGroup->accounts()->findOrFail(json_decode($res->getContent())->data->id);
+                $accounts=app(\FireflyIII\Repositories\Account\AccountRepositoryInterface::class);
+                $journals=app(\FireflyIII\Repositories\Journal\JournalRepositoryInterface::class);
+                foreach ([$accounts,$journals] as $repo) $repo->setUser($r->user());
+                $opening=$accounts->getOpeningBalance($account);
+                $this->check($opening !== null);
+                $journals->reconcileById($opening->id);
+                $this->check($opening->transactions()->where('reconciled',true)->count()===2);
+            }
             if ($r->is('api/v1/bills','api/v1/bills/*')) {
                 $r->validate(['free_alternative'=>'nullable|date_format:Y-m-d|after:date']);
                 $id=json_decode($res->getContent())->data->id;
@@ -101,7 +111,7 @@ final class Ledger
         foreach ($g->transactionJournals()->orderBy('id')->get() as $j) {
             $legs=[];
             foreach ($j->transactions()->orderBy('id')->get() as $t) $legs[]=['account'=>$t->account_id,'cents'=>(int)bcmul($t->amount,'100',0)];
-            $journals[]=['id'=>$j->id,'group'=>$j->transaction_group_id,'type'=>$j->transactionType->type,'date'=>$j->date->toDateString(),'name'=>$j->description,'currency'=>$j->transactionCurrency->code,'legs'=>$legs,'budgets'=>$j->budgets->modelKeys(),'bill'=>$j->bill_id];
+            $journals[]=['id'=>$j->id,'group'=>$j->transaction_group_id,'type'=>$j->transactionType->type,'date'=>$j->date->toDateString(),'name'=>$j->description,'currency'=>$j->transactionCurrency->code,'legs'=>$legs,'reconciled'=>$j->transactions->every(fn($t)=>$t->reconciled),'budgets'=>$j->budgets->modelKeys(),'bill'=>$j->bill_id];
         }
         foreach ($g->budgets()->orderBy('id')->get() as $b) {
             foreach ($b->budgetlimits()->orderBy('id')->get() as $l) {
