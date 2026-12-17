@@ -106,7 +106,13 @@ final class Ledger
         $g=$r->user()->userGroup;
         $accounts=$journals=$limits=$bills=[];
         foreach ($g->accounts()->orderBy('id')->get() as $a) {
-            $accounts[]=['id'=>$a->id,'name'=>$a->name,'type'=>$a->accountType->type,'role'=>$a->accountMeta->firstWhere('name','account_role')?->data];
+            $entry=['id'=>$a->id,'name'=>$a->name,'type'=>$a->accountType->type,'role'=>$a->accountMeta->firstWhere('name','account_role')?->data];
+            if ($entry['role'] === 'ccAsset') {
+                $date = $a->accountMeta->firstWhere('name','cc_monthly_payment_date')?->data;
+                $entry['credit_card_type'] = $a->accountMeta->firstWhere('name','cc_type')?->data;
+                $entry['monthly_payment_date'] = $date ? substr($date, 0, 10) : null;
+            }
+            $accounts[]=$entry;
         }
         foreach ($g->transactionJournals()->orderBy('id')->get() as $j) {
             $legs=[];
@@ -145,6 +151,21 @@ final class Ledger
         $data=compact('reconciliations','household','accounts','journals','limits','bills','income');
         foreach ([Terms::class,Observations::class] as $extension) {
             $data+=$extension::snapshot($g);
+        }
+        // One current statement per card. Transfers after its closing day reduce
+        // that statement, not later purchases. Recompute on edits and reversals.
+        foreach ($data['statements'] as $i=>$statement) {
+            $remaining = $statement['cents'];
+            foreach ($journals as $j) {
+                if ($remaining === null || $j['type'] !== 'Transfer' || $j['currency'] !== 'USD'
+                    || $j['date'] <= $statement['date']) continue;
+                foreach ($j['legs'] as $leg) {
+                    if ($leg['account'] === $statement['account'] && $leg['cents'] > 0) {
+                        $remaining = max(0, $remaining - $leg['cents']);
+                    }
+                }
+            }
+            $data['statements'][$i]['remaining'] = $remaining;
         }
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;

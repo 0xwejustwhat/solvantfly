@@ -14,7 +14,7 @@ use Illuminate\Validation\ValidationException;
 final class Terms
 {
     private const LISTS = [
-        'card'=>'cards', 'cycle'=>'cycles', 'allocation'=>'allocations', 'offer'=>'offers',
+        'statement'=>'statements', 'card'=>'cards', 'cycle'=>'cycles', 'allocation'=>'allocations', 'offer'=>'offers',
         'route'=>'routes', 'income_match'=>'income_matches', 'unknown'=>'unknowns',
     ];
 
@@ -36,6 +36,8 @@ final class Terms
         $option = ['cents'=>$money, 'fee'=>$fee, 'delay'=>'required|integer|min:0|max:3650', 'expires'=>$day];
         $cycle = ['bill'=>$id, 'date'=>$day];
         $rules = $remove ? [] : match ($kind) {
+            'statement'=>['account'=>$id, 'date'=>$day, 'cents'=>'nullable|integer|min:0|max:99999999999',
+                'source'=>'nullable|integer|min:1'],
             'card'=>['account'=>$id, 'limit'=>'nullable|integer|min:0|max:99999999999',
                 'apr'=>'nullable|integer|min:0|max:1000000', 'grace'=>'required|boolean',
                 'fee'=>$fee, 'start'=>$day, 'end'=>'nullable|date_format:Y-m-d|after_or_equal:start'],
@@ -66,6 +68,9 @@ final class Terms
         }
         if (!$remove && $kind === 'offer') {
             self::check($fields['repay'] <= $fields['cents'] + $fields['fee']);
+        }
+        if (!$remove && $kind === 'statement') {
+            $fields += ['cents'=>null, 'source'=>null];
         }
         return $fields;
     }
@@ -186,7 +191,10 @@ final class Terms
     /** false = invalid; null = no posting; string = fingerprint of accepted native evidence. */
     private function validateLink(string $kind, array $f): string|false|null
     {
-        if (isset($f['account']) && !$this->asset($f['account'], $kind === 'card')) {
+        if (isset($f['account']) && !$this->asset($f['account'], in_array($kind, ['card','statement'], true))) {
+            return false;
+        }
+        if ($kind === 'statement' && isset($f['source']) && !$this->asset($f['source'])) {
             return false;
         }
         if ($kind === 'route' && !($this->asset($f['source']) && $this->asset($f['target']))) {
@@ -230,6 +238,8 @@ final class Terms
 
     private function validateTotals(array $state): void
     {
+        $accounts = array_column($state['statements'], 'account');
+        self::check(count($accounts) === count(array_unique($accounts)), 'Edit the existing current statement');
         $cards = $state['cards'];
         usort($cards, fn($a, $b)=>[$a['account'], $a['start']] <=> [$b['account'], $b['start']]);
         $previous = null;
