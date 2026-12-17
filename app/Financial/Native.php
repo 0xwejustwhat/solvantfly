@@ -13,6 +13,7 @@ use FireflyIII\Repositories\Account\AccountRepositoryInterface;
 use FireflyIII\Repositories\TransactionGroup\TransactionGroupRepositoryInterface;
 use FireflyIII\Support\Facades\Amount;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 final class Native
@@ -134,6 +135,29 @@ final class Native
                 && !$group->transactionJournals()->whereKey($journalId)->exists()
                 && !$journal->transactions()->exists(), 'Native reversal mismatch.', 409);
         });
+    }
+
+    /** Called under the batch's household lock, before settlement reads the books. */
+    public static function createPayee(UserGroup $group, string $name): int
+    {
+        self::authorize($group, UserRoleEnum::FULL);
+        $name = trim($name);
+        Settlement::require('' !== $name && mb_strlen($name) <= 1024 && !preg_match('/[\p{Cc}\p{Cf}]/u', $name), 'new_payee');
+        $request = AccountRequest::create('/', 'POST', [
+            'name' => $name, 'type' => 'expense', 'active' => true,
+            'currency_id' => Amount::getPrimaryCurrencyByUserGroup($group)->id,
+        ]);
+        $data = $request->getAllAccountData();
+        // Firefly's factory can return an existing account. This option is create-only.
+        $key = static fn (string $value): string => mb_convert_case(Str::squish($value), MB_CASE_FOLD);
+        $wanted = $key($name);
+        Settlement::require('' !== $wanted && $name === $data['name']
+            && !$group->accounts()->pluck('name')->contains(static fn ($existing) => $key($existing) === $wanted), 'new_payee');
+        $account = self::accounts($group)->store($data);
+        Settlement::require($account->wasRecentlyCreated, 'new_payee');
+        self::check($account->user_group_id === $group->id && $account->active && $account->name === $name
+            && Type::EXPENSE->value === $account->accountType->type, 'Invalid native payee.', 409);
+        return $account->id;
     }
 
     public static function wallet(UserGroup $group): int

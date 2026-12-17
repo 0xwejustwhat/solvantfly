@@ -24,6 +24,14 @@ The snapshot is a JSON object, not a paginated list. Signed `accounts[].balance`
 
 `POST commitments` takes a request ID (1–100 ASCII letters, digits, dot, colon, underscore or hyphen), `expected_revision` (integer) and ordered `commands` (1–100 objects). Each command has a `type`. Fact references share one household namespace. Response: `request_id`, `previous_revision`, `revision`, `changes` (command index, kind, ref and data). A retry returns the original response, not today's links. Re-read the snapshot for current state. On 409 refresh before making a new decision. On 422 correct the indicated field. A batch commits or rolls back together. No automatic retry of ambiguous posts with a different ID.
 
+For a new `payment` withdrawal allocated to one or more outgoing schedule occurrences, supply **either** an existing `destination_id` **or** `new_payee`, never both (even null). Example command:
+
+```json
+{"type":"payment","ref":"first","source_id":1,"new_payee":"City Water","date":"2026-01-31","amount":1000,"description":"Water","allocations":[{"target":"water@2026-01-31","amount":1000}]}
+```
+
+`new_payee` explicitly creates an active native expense account in the authenticated group. Use a nonblank string of at most 1024 characters after trimming, without control or format characters. Names changed by native conversion or matching any existing group account (ignoring case and whitespace runs) fail with 422; never guess an ID. Reads and schedule creation do not create payees. The account, verified journal and allocations commit together. The normal payment change returns `data.journal_id`, `data.allocations` and `data.movement` with the numeric `destination_id`, not `new_payee`. Reuse that ID on subsequent payments; for a retry resend the original request unchanged.
+
 - [Balance reports and reconciliation](checkpoints.md)
 - [Schedules](schedule.md)
 - [Invoices, payments and evidence](settlement.md)

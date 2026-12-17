@@ -21,7 +21,8 @@ final class Settlement
         $type = $cmd['type'] ?? null;
         $fields = match ($type) {
             'invoice' => [...self::MOVEMENT, 'due', 'occurrence_id', 'account_id'],
-            'payment', 'correct_payment' => [...self::MOVEMENT, 'allocations'],
+            'payment' => [...self::MOVEMENT, 'allocations', 'new_payee'],
+            'correct_payment' => [...self::MOVEMENT, 'allocations'],
             'allocate' => ['allocations'],
             'link_payment' => ['journal_id', 'allocations'],
             'reverse_payment' => [],
@@ -36,6 +37,11 @@ final class Settlement
         };
         foreach (array_diff(array_keys($cmd), ['ref', 'type'], $fields) as $key) {
             self::require(false, (string) $key);
+        }
+        if (array_key_exists('new_payee', $cmd)) {
+            self::require(!array_key_exists('destination_id', $cmd) && 'withdrawal' === ($cmd['posting'] ?? 'withdrawal')
+                && !empty($cmd['allocations']) && is_string($cmd['new_payee']), 'new_payee');
+            $cmd['destination_id'] = Native::createPayee($group, $cmd['new_payee']);
         }
         [$journals, $accounts] = SettlementBooks::read($group);
         $movement = in_array('posting', $fields, true) ? self::movement($cmd, $accounts) : null;
