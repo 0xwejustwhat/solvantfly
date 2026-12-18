@@ -1,3 +1,5 @@
+> **SolvantFly fork:** [Product requirements](docs/solvantfly-prd-v0.1.md) · [Implementation plan](docs/solvantfly-implementation-plan-v0.1.md). These describe proposed changes, not released features. Upstream documentation follows.
+
 <p align="center">
   <a href="https://firefly-iii.org/">
     <img src="https://raw.githubusercontent.com/firefly-iii/firefly-iii/develop/.github/assets/img/logo-small.png" alt="Firefly III" width="120" height="178">
