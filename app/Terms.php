@@ -149,30 +149,29 @@ final class Terms
         foreach ($data['income_distinct'] as $m) {
             $distinct[$m['journal']][$m['income']][$m['date']] = true;
         }
-        $label = static fn($s) => mb_strtolower(preg_replace('/\s+/u', ' ', trim($s)));
+        $compact = static fn($s) => preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower($s));
         foreach ($data['journals'] as $j) {
             if ($j['type'] !== 'Deposit' || isset($used[$j['id']]) || $j['currency'] !== 'USD') continue;
             $legs = array_column($j['legs'], 'cents', 'account');
             $posted = CarbonImmutable::parse($j['date'], 'UTC');
+            $description = $compact($j['name']);
             foreach ($data['income'] as $inc) {
                 $amount = $legs[$inc->account_id] ?? 0;
                 if ($amount <= 0) continue;
-                $sameName = $label($j['name']) === $label($inc->name);
-                // A same-account receipt on the due date warrants a question even
-                // when both the description and amount changed. For nearby dates
-                // require corroboration from the amount or descriptor words.
-                if (!$sameName && $amount !== $inc->cents && !self::occurs($j['date'], $inc->due, $inc->end, $inc->repeat)) {
-                    $words = static fn($s) => preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($s), -1, PREG_SPLIT_NO_EMPTY);
-                    if (!array_intersect($words($j['name']), $words($inc->name))) continue;
-                }
+                // Account and nearby timing alone warrant review, not settlement.
+                // Recognizable names extend the search even with bank affixes.
+                $expected = $compact($inc->name);
+                $recognizable = ($expected !== '' && $description === $expected)
+                    || (mb_strlen($expected) >= 4 && str_contains($description, $expected))
+                    || (mb_strlen($description) >= 4 && str_contains($expected, $description));
                 // Include shifted postings without consuming another cycle.
                 if ($inc->repeat === 'once') {
                     $day = $inc->due;
                     $distance = $posted->diffInDays(CarbonImmutable::parse($day, 'UTC'), true);
-                    if (!$sameName && $distance > 3) continue;
+                    if (!$recognizable && $distance > 3) continue;
                 } else {
                     $day = null;
-                    $window = $sameName ? ['weekly'=>6,'biweekly'=>13,'monthly'=>30][$inc->repeat] : 3;
+                    $window = $recognizable ? ['weekly'=>6,'biweekly'=>13,'monthly'=>30][$inc->repeat] : 3;
                     for ($i=0; $i <= $window; ++$i) {
                         foreach ($i && $i <= 3 ? [-$i,$i] : [-$i] as $shift) {
                             $date = $posted->addDays($shift)->toDateString();
