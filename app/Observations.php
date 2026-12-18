@@ -48,6 +48,26 @@ final class Observations
     public static function write(Request $r): JsonResponse
     {
         self::check(DB::transactionLevel() && $r->hasHeader('Idempotency-Key') && $r->isJson());
+        if ($r->has('initial_history')) {
+            // Only an empty ledger has no prior native payments to match.
+            $g=$r->user()->userGroup;
+            self::check(!$g->transactionJournals()->exists() && !self::rows($g)->exists());
+            $r->validate(['initial_history'=>'required|array|list|max:1000',
+                'initial_history.*.reference'=>'required|string|distinct:strict']);
+            $rows=$r->input('initial_history');
+            foreach ($rows as $row) {
+                self::check(!array_key_exists('initial_history',$row));
+                $part=clone $r;
+                $part->setJson(new \Symfony\Component\HttpFoundation\InputBag($row));
+                self::record($part,true);
+            }
+            return response()->json(['ok'=>true]);
+        }
+        return self::record($r,false);
+    }
+
+    private static function record(Request $r,bool $initial): JsonResponse
+    {
         $date = 'required|date_format:Y-m-d';
         $d = $r->validate([
             'reference'=>'required|string|max:255', 'name'=>'required|string|max:255',
@@ -126,7 +146,7 @@ final class Observations
             }
         }
         if ($d['status'] === 'posted') {
-            $journal ??= self::findJournal($g,$d);
+            if (!$initial) $journal ??= self::findJournal($g,$d);
             if (!$journal && $d['status'] === 'posted') {
                 $journal = self::post($r,$repo,$d);
                 $d['created_journal'] = true;
