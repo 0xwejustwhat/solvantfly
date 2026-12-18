@@ -118,6 +118,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
                                              'auth:api',
                                              Binder::class,
                                              CatchBlockedUsers::class,
+                                             \FireflyIII\Ledger::class,
                                          ]
                       );
                       $middleware->appendToGroup('api_basic', [AcceptHeaders::class, Binder::class]);
