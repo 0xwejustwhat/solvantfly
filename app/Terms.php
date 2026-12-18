@@ -158,7 +158,13 @@ final class Terms
                 $amount = $legs[$inc->account_id] ?? 0;
                 if ($amount <= 0) continue;
                 $sameName = $label($j['name']) === $label($inc->name);
-                if (!$sameName && $amount !== $inc->cents) continue;
+                // A same-account receipt on the due date warrants a question even
+                // when both the description and amount changed. For nearby dates
+                // require corroboration from the amount or descriptor words.
+                if (!$sameName && $amount !== $inc->cents && !self::occurs($j['date'], $inc->due, $inc->end, $inc->repeat)) {
+                    $words = static fn($s) => preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($s), -1, PREG_SPLIT_NO_EMPTY);
+                    if (!array_intersect($words($j['name']), $words($inc->name))) continue;
+                }
                 // Include shifted postings without consuming another cycle.
                 if ($inc->repeat === 'once') {
                     $day = $inc->due;
