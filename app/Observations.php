@@ -317,6 +317,9 @@ final class Observations
         } else {
             foreach (DB::table('expected_deposits')->where('account_id',$d['account'])->get() as $income) {
                 if (self::label($income->name) !== $name || !self::occurs($income->due,$income->end_date,$income->repeat,0,$day)) continue;
+                foreach ($state['income_distinct'] as $other) {
+                    if ($other['journal'] === $journal->id && $other['income'] === $income->id && $other['date'] === $day) continue 2;
+                }
                 foreach ($state['income_matches'] as $match) {
                     if ($match['income'] === $income->id && $match['date'] === $day) continue 2;
                 }

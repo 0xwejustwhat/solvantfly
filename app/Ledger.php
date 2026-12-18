@@ -407,6 +407,17 @@ final class Ledger
             ->orderBy('account')->pluck('details')->map(static fn($v)=>json_decode($v,false,512,JSON_THROW_ON_ERROR))->all();
         $terms=DB::table('household_arrangements')->where('household',$household)->value('terms');
         $data['arrangements']=$terms===null ? null : json_decode($terms,false,512,JSON_THROW_ON_ERROR);
+        $data['income_review'] = Terms::depositReview($data);
+        // A prior question about an observed deposit is not current evidence
+        // once its candidate was resolved or the expectation changed.
+        $open = array_column($data['income_review'], 'journal');
+        foreach ($data['observations'] as $i=>$row) {
+            if ($row['journal'] && isset($row['possible_income']) && !in_array($row['journal'], $open, true)) {
+                $data['observations'][$i]['status'] = 'posted';
+                $data['observations'][$i]['possible_income'] = [];
+                $data['observations'][$i]['question'] = null;
+            }
+        }
         $data+=$this->settlements($data);
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
