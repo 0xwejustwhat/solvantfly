@@ -1,3 +1,7 @@
+create table account_positions (
+    account bigint primary key references accounts(id),
+    details json not null
+);
 create table ledger_pins (household bigint, revision text, body json, primary key(household,revision));
 create table ledger_receipts (household bigint, request_id uuid, fingerprint text not null, revision text not null, primary key(household,request_id));
 create table expected_deposits (repeat text not null default 'once', end_date date, id bigserial primary key, account_id bigint not null references accounts(id), name text not null, due date not null, cents bigint not null check(cents>0));

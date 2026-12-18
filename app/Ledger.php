@@ -20,9 +20,9 @@ final class Ledger
     public function handle(Request $r, $next)
     {
         $key=$r->header('Idempotency-Key');
-        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
+        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
         $this->check(\Illuminate\Support\Str::isUuid($key));
-        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
         return DB::transaction(function () use ($r,$next,$key) {
             $h=$r->user()->user_group_id;
             DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
@@ -64,6 +64,31 @@ final class Ledger
         $a=$r->user()->userGroup->accounts()->findOrFail($r->input('account_id'));
         $this->check($a->accountType->type==='Asset account');
         return $a->id;
+    }
+
+    // A reported closing position is not a transaction. Preserve the basis and
+    // separately stated payment obligations even when the amount is unknown.
+    public function position(Request $r)
+    {
+        $v=$r->validate([
+            'account'=>'required|integer', 'date'=>'nullable|date_format:Y-m-d',
+            'cents'=>'nullable|integer|required_with:date', 'confirmed'=>'required|boolean',
+            'source'=>'required|in:manual,plaid', 'reference'=>'required|string|max:255',
+            'payer'=>'nullable|integer', 'payments'=>'present|array',
+            'payments.*.date'=>'required|date_format:Y-m-d', 'payments.*.cents'=>'required|integer|min:1',
+            'payments.*.reference'=>'required|string|distinct', 'contract'=>'nullable|array',
+        ]);
+        $g=$r->user()->userGroup;
+        $account=$g->accounts()->findOrFail($v['account']);
+        $this->check(in_array($account->accountType->type,['Asset account','Loan','Debt','Mortgage'],true));
+        $this->check(isset($v['date'])===isset($v['cents']) && (!$v['confirmed'] || isset($v['date'])));
+        if ($v['payments'] || isset($v['payer'])) {
+            $this->check(isset($v['payer']) && $v['payer']!==$account->id);
+            $payer=$g->accounts()->findOrFail($v['payer']);
+            $this->check($payer->accountType->type==='Asset account' && $payer->accountMeta->firstWhere('name','account_role')?->data!=='ccAsset');
+        }
+        DB::table('account_positions')->updateOrInsert(['account'=>$account->id],['details'=>json_encode($v,JSON_THROW_ON_ERROR)]);
+        return response()->json(['ok'=>true]);
     }
 
     public function expect(Request $r)
@@ -167,6 +192,8 @@ final class Ledger
             }
             $data['statements'][$i]['remaining'] = $remaining;
         }
+        $data['positions']=DB::table('account_positions')->whereIn('account',array_column($accounts,'id'))
+            ->orderBy('account')->pluck('details')->map(static fn($v)=>json_decode($v,false,512,JSON_THROW_ON_ERROR))->all();
         $data+=$this->settlements($data);
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
