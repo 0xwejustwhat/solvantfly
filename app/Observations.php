@@ -26,9 +26,18 @@ final class Observations
     public static function snapshot($g): array
     {
         $observations = [];
+        $active = array_fill_keys($g->transactionJournals()->pluck('transaction_journals.id')->all(), true);
         foreach (self::rows($g)->orderBy('id')->get() as $row) {
             unset($row->household);
             foreach (['splits','links'] as $field) $row->$field = json_decode($row->$field, true, flags: JSON_THROW_ON_ERROR);
+            // Keep the source evidence, but a reversed journal is not a current settlement.
+            if ($row->journal && !isset($active[$row->journal])) {
+                $row->journal = null;
+                $row->created_journal = false;
+                $row->links = [];
+                $row->status = 'ambiguous';
+                $row->question = 'The recorded transaction was reversed. Is the bank entry still correct?';
+            }
             // A reduced deposit is not evidence that the full expected
             // amount will also arrive. Surface candidates, not settlements.
             if ($row->status === 'ambiguous' && $row->cents > 0) {
@@ -124,8 +133,21 @@ final class Observations
         $repo->setUserGroup($g);
         $d += ['journal'=>null,'created_journal'=>false,'links'=>'[]','question'=>null];
         $journal = null;
+        $incomeLink = null;
         if ($old?->journal) {
             $journal = $g->transactionJournals()->find($old->journal);
+            // A date-only correction of the same observed deposit does not
+            // change which expected paycheck was paid. Retain only a live link.
+            if ($journal && $old->created_journal && $d['status']==='posted' && $d['cents']>0
+                && $old->account===$d['account'] && $old->name===$d['name']
+                && $old->cents===$d['cents'] && $old->date!==$d['date']) {
+                $links = json_decode($old->links,true,flags:JSON_THROW_ON_ERROR);
+                foreach (Terms::snapshot($g)['income_matches'] as $match) {
+                    if ($match['journal']===$journal->id && $links==[['kind'=>'income_match'] + $match]) {
+                        $incomeLink = $match;
+                    }
+                }
+            }
             self::unlink($r, $old);
             if (!$same || $d['status'] !== 'posted') {
                 if ($journal && $old->created_journal) {
@@ -146,14 +168,14 @@ final class Observations
             }
         }
         if ($d['status'] === 'posted') {
-            if (!$initial) $journal ??= self::findJournal($g,$d);
+            if (!$initial && !$incomeLink) $journal ??= self::findJournal($g,$d);
             if (!$journal && $d['status'] === 'posted') {
                 $journal = self::post($r,$repo,$d);
                 $d['created_journal'] = true;
             }
             if ($journal) {
                 $d['journal'] = $journal->id;
-                self::allocate($r,$journal,$d,$splits);
+                self::allocate($r,$journal,$d,$splits,$incomeLink);
             } else self::check(!$splits,'Clarify the recorded payment before splitting it');
         }
         self::rows($g)->updateOrInsert(['household'=>$g->id,'reference'=>$ref],$d);
@@ -182,12 +204,14 @@ final class Observations
     private static function findJournal($g, array &$d)
     {
         $matches = [];
+        $claimed = array_fill_keys(self::rows($g)->where('account',$d['account'])->whereNotNull('journal')->pluck('journal')->all(),true);
         foreach ($g->transactionJournals()->whereDate('date',$d['date'])->get() as $j) {
+            if (isset($claimed[$j->id])) continue;
             if (!in_array($j->transactionType->type,['Withdrawal','Deposit','Transfer'],true) || !self::matches($j,$d)) continue;
             $matches[] = $j;
         }
         if (!$matches) return null;
-        if (count($matches) !== 1 || self::rows($g)->where(['journal'=>$matches[0]->id,'account'=>$d['account']])->exists()) {
+        if (count($matches) !== 1) {
             self::ask($d,'Is this another transaction or one already recorded?');
             return null;
         }
@@ -256,7 +280,7 @@ final class Observations
         return $months && $delta % ($months*($skip+1)) === 0 && $anchor->addMonthsNoOverflow($delta)->toDateString() === $day;
     }
 
-    private static function allocate(Request $r, $journal, array &$d, array $splits): void
+    private static function allocate(Request $r, $journal, array &$d, array $splits, ?array $incomeLink): void
     {
         $g = $r->user()->userGroup;
         $state = Terms::snapshot($g);
@@ -267,7 +291,9 @@ final class Observations
         $commands = [];
         $name = self::label($d['name']);
         $day = $d['date'];
-        if ($splits) {
+        if ($incomeLink) {
+            $commands[] = ['kind'=>'income_match','income'=>$incomeLink['income'],'date'=>$incomeLink['date']];
+        } elseif ($splits) {
             foreach ($splits as $split) $commands[] = ['kind'=>'allocation'] + $split;
         } elseif ($d['cents'] < 0) {
             foreach ($g->bills()->where('active',true)->get() as $bill) {
