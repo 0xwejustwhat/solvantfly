@@ -15,7 +15,7 @@ final class Terms
 {
     private const LISTS = [
         'statement'=>'statements', 'card'=>'cards', 'cycle'=>'cycles', 'allocation'=>'allocations', 'offer'=>'offers',
-        'route'=>'routes', 'income_match'=>'income_matches', 'unknown'=>'unknowns',
+        'route'=>'routes', 'income_match'=>'income_matches', 'income_distinct'=>'income_distinct', 'unknown'=>'unknowns',
     ];
 
     private static function check(bool $ok, string $reason = 'Invalid accounting terms'): void
@@ -43,7 +43,7 @@ final class Terms
                 'fee'=>$fee, 'start'=>$day, 'end'=>'nullable|date_format:Y-m-d|after_or_equal:start'],
             'cycle'=>$cycle + ['cents'=>$fee, 'cancelled'=>'required|boolean'],
             'allocation'=>$cycle + ['journal'=>$id, 'cents'=>$money],
-            'income_match'=>['income'=>$id, 'date'=>$day, 'journal'=>$id],
+            'income_match', 'income_distinct'=>['income'=>$id, 'date'=>$day, 'journal'=>$id],
             'offer'=>$option + ['account'=>$id, 'name'=>$name, 'due'=>$day.'|after_or_equal:expires', 'repay'=>$money],
             'route'=>$option + ['source'=>$id, 'target'=>$id.'|different:source'],
             'unknown'=>['name'=>$name, 'detail'=>'required|string|max:1000'],
@@ -138,6 +138,52 @@ final class Terms
     private array $accounts = [];
     private array $bills = [];
     private array $journals = [];
+    // Review is not settlement. Derive candidates from the same native rows
+    // regardless of the order or channel through which they were entered.
+    public static function depositReview(array $data): array
+    {
+        $review = $closed = $used = $distinct = [];
+        foreach ($data['income_matches'] as $m) {
+            $closed[$m['income']][$m['date']] = $used[$m['journal']] = true;
+        }
+        foreach ($data['income_distinct'] as $m) {
+            $distinct[$m['journal']][$m['income']][$m['date']] = true;
+        }
+        $label = static fn($s) => mb_strtolower(preg_replace('/\s+/u', ' ', trim($s)));
+        foreach ($data['journals'] as $j) {
+            if ($j['type'] !== 'Deposit' || isset($used[$j['id']]) || $j['currency'] !== 'USD') continue;
+            $legs = array_column($j['legs'], 'cents', 'account');
+            $posted = CarbonImmutable::parse($j['date'], 'UTC');
+            foreach ($data['income'] as $inc) {
+                $amount = $legs[$inc->account_id] ?? 0;
+                if ($amount <= 0) continue;
+                $sameName = $label($j['name']) === $label($inc->name);
+                if (!$sameName && $amount !== $inc->cents) continue;
+                // Include shifted postings without consuming another cycle.
+                if ($inc->repeat === 'once') {
+                    $day = $inc->due;
+                    $distance = $posted->diffInDays(CarbonImmutable::parse($day, 'UTC'), true);
+                    if (!$sameName && $distance > 3) continue;
+                } else {
+                    $day = null;
+                    $window = $sameName ? ['weekly'=>6,'biweekly'=>13,'monthly'=>30][$inc->repeat] : 3;
+                    for ($i=0; $i <= $window; ++$i) {
+                        foreach ($i && $i <= 3 ? [-$i,$i] : [-$i] as $shift) {
+                            $date = $posted->addDays($shift)->toDateString();
+                            if (self::occurs($date, $inc->due, $inc->end, $inc->repeat)) {
+                                $day = $date;
+                                break 2;
+                            }
+                        }
+                    }
+                }
+                if (!$day || isset($closed[$inc->id][$day]) || isset($distinct[$j['id']][$inc->id][$day])) continue;
+                $review[] = ['income'=>$inc->id, 'date'=>$day, 'journal'=>$j['id']];
+            }
+        }
+        return $review;
+    }
+
     private array $income = [];
     private array $inactive = [];
 
@@ -210,7 +256,7 @@ final class Terms
         if (!isset($f['journal'])) {
             return null;
         }
-        $deposit = $kind === 'income_match';
+        $deposit = in_array($kind, ['income_match','income_distinct'], true);
         $j = $this->journals[$f['journal']] ??= $this->group->transactionJournals()->find($f['journal']);
         if (!$j || $j->transactionType->type !== ($deposit ? 'Deposit' : 'Withdrawal')
             || $j->transactionCurrency->code !== 'USD' || $j->transactions->count() !== 2) {
@@ -232,8 +278,12 @@ final class Terms
         } elseif ($j->bill_id && (int)$j->bill_id !== $f['bill']) {
             return false;
         }
-        return hash('sha256', json_encode([$j->id, $j->date->toDateString(), $j->description, $j->bill_id,
-            $legs[0]->account_id, $legs[1]->account_id, $amount], JSON_THROW_ON_ERROR));
+        $facts = [$j->id, $j->date->toDateString(), $j->description, $j->bill_id,
+            $legs[0]->account_id, $legs[1]->account_id, $amount];
+        if ($kind === 'income_distinct') {
+            $facts[] = [$inc->name, $inc->cents, $inc->due, $inc->repeat, $inc->end_date];
+        }
+        return hash('sha256', json_encode($facts, JSON_THROW_ON_ERROR));
     }
 
     private function validateTotals(array $state): void
@@ -251,7 +301,14 @@ final class Terms
         $matched = $deposits = [];
         foreach ($state['income_matches'] as $m) {
             self::check(!isset($matched[$m['income']][$m['date']]) && !isset($deposits[$m['journal']]), 'Already matched');
-            $matched[$m['income']][$m['date']] = $deposits[$m['journal']] = true;
+            $matched[$m['income']][$m['date']] = $m['journal'];
+            $deposits[$m['journal']] = true;
+        }
+        $distinct = [];
+        foreach ($state['income_distinct'] as $m) {
+            $key = $m['journal'].':'.$m['income'].':'.$m['date'];
+            self::check(!isset($distinct[$key]) && ($matched[$m['income']][$m['date']] ?? null) !== $m['journal'], 'Conflicting deposit decision');
+            $distinct[$key] = true;
         }
         $due = $remaining = $splits = [];
         foreach ($state['cycles'] as $c) {
