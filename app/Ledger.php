@@ -20,9 +20,9 @@ final class Ledger
     public function handle(Request $r, $next)
     {
         $key=$r->header('Idempotency-Key');
-        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
+        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
         $this->check(\Illuminate\Support\Str::isUuid($key));
-        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
         return DB::transaction(function () use ($r,$next,$key) {
             $h=$r->user()->user_group_id;
             DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
@@ -33,7 +33,9 @@ final class Ledger
                 $this->check($receipt->fingerprint===$hash,'Different retry',409);
                 return response()->json(['revision'=>$receipt->revision]);
             }
-            $this->check($this->capture($r)['revision']===$r->header('If-Match'),'Records changed',409);
+            $before=$this->capture($r);
+            $this->check($before['revision']===$r->header('If-Match'),'Records changed',409);
+            if ($r->is('api/v1/arrangements')) $r->attributes->set('ledgerBefore',$before);
             $res=$next($r);
             $this->check($res->isSuccessful(),'Save refused');
             if ($r->is('api/v1/accounts') && $r->boolean('reconcile_opening')) {
@@ -111,6 +113,215 @@ final class Ledger
             DB::table('limit_sources')->insert(['limit_id'=>$limit->id,'account_id'=>$account]);
         }
         return response()->json(['ok'=>true]);
+    }
+
+    public function arrangements(Request $r)
+    {
+        // Use the receipt's original JSON, not trimmed strings or merged query parameters.
+        $terms=json_decode($r->getContent());
+        $this->check($terms instanceof \stdClass);
+        $this->validateArrangements($terms,$r->attributes->get('ledgerBefore'));
+        DB::table('household_arrangements')->updateOrInsert(
+            ['household'=>$r->user()->user_group_id],
+            ['terms'=>json_encode($terms,JSON_THROW_ON_ERROR)]
+        );
+        return response()->json(['ok'=>true]);
+    }
+
+    // A trailing ? on a field permits omission; a leading ? on a type permits null.
+    // Do not fill defaults: the captured terms must retain the submitted shape.
+    private const ARRANGEMENT_FIELDS = [
+        'Arrangements' => [
+            'reserve'=>'nonnegative', 'timezone'=>'zone', 'creditors'=>'Creditor[]', 'routes'=>'Route[]',
+            'funding_links'=>'FundingLink[]', 'bills'=>'Bill[]', 'spending'=>'Flow[]', 'income'=>'Flow[]',
+            'reconciliations'=>'Reconciliation[]', 'evidence'=>'Evidence[]',
+        ],
+        'Reconciliation' => [
+            'transaction_id'=>'id', 'confirmation_id'=>'id',
+        ],
+        'Evidence' => [
+            'transaction_id'=>'id', 'item_id'=>'?string', 'binding'=>'?string',
+        ],
+        'AmountBounds' => [
+            'min_cents?'=>'?nonnegative', 'max_cents?'=>'?nonnegative', 'increment_cents?'=>'?positive',
+        ],
+        'DateWindow' => [
+            'earliest?'=>'?date', 'latest?'=>'?date',
+        ],
+        'PaymentConstraint' => [
+            'payment_id'=>'id', 'amount'=>'AmountBounds', 'window'=>'DateWindow',
+        ],
+        'ExactTotal' => [
+            'payment_ids'=>'string[]', 'amount_cents?'=>'?nonnegative',
+        ],
+        'ChangePermission' => [
+            'status?'=>'available|conditional|locked|unknown', 'cutoff?'=>'?date', 'charge_cents?'=>'?nonnegative',
+        ],
+        'Payment' => [
+            'id'=>'id', 'date'=>'?date', 'amount_cents'=>'?nonnegative', 'status?'=>'remaining|completed',
+        ],
+        'CycleAnchor' => [
+            'payment_id'=>'id', 'kind'=>'month_day|previous_month_end', 'day?'=>'?day',
+        ],
+        'CycleRecurrence' => [
+            'frequency?'=>'=monthly', 'anchors'=>'CycleAnchor[]',
+        ],
+        'PaymentTerms' => [
+            'cycle_month?'=>'?month', 'recurrence?'=>'?CycleRecurrence',
+            'future_eligibility?'=>'confirmed|conditional|unknown', 'mode?'=>'fixed|adjustable_split',
+            'current_schedule'=>'Payment[]', 'constraints?'=>'PaymentConstraint[]', 'total?'=>'?ExactTotal',
+            'change?'=>'ChangePermission', 'coupling?'=>'independent|unknown|unsupported',
+            'source_statement?'=>'string',
+        ],
+        'Flow' => [
+            'discovery_id?'=>'?discovery', 'id'=>'id', 'name'=>'string', 'amount_cents'=>'?nonnegative',
+            'date'=>'?date', 'recurrence'=>'once|weekly|biweekly|monthly', 'account_id'=>'?account',
+            'monthly_anchor_day?'=>'?day', 'native'=>'?positive',
+        ],
+        'LateCharge' => [
+            'kind'=>'flat|percentage', 'amount_cents?'=>'?nonnegative', 'rate_bps?'=>'?bps',
+            'base?'=>'original_amount|explicit', 'base_cents?'=>'?nonnegative', 'trigger'=>'after_due|after_grace',
+            'rounding'=>'ceil|half_up', 'frequency?'=>'=once',
+            'incurred?'=>'not_incurred|outstanding|included|paid',
+        ],
+        'Creditor' => [
+            'id'=>'id', 'name'=>'id', 'aliases?'=>'string[]',
+        ],
+        'BillPayment' => [
+            'id'=>'id', 'occurrence_date'=>'date', 'settled_on'=>'date', 'amount_cents'=>'positive',
+        ],
+        'Bill' => [
+            'discovery_id?'=>'?discovery', 'creditor_id?'=>'?id', 'payments?'=>'BillPayment[]',
+            'cutoff_date?'=>'?date', 'prevent_harm_cents?'=>'?positive', 'grace_through?'=>'?date',
+            'settled_on?'=>'?date', 'payment_terms?'=>'?PaymentTerms', 'late_charge?'=>'?LateCharge',
+            'consequence?'=>'string', 'consequence_source?'=>'string', 'id'=>'id', 'name'=>'string',
+            'amount_cents'=>'?nonnegative', 'due_date'=>'date', 'recurrence'=>'once|weekly|biweekly|monthly',
+            'account_id'=>'?account', 'accepted_account_ids?'=>'?account[]', 'autopay'=>'bool', 'required'=>'bool',
+            'late_fee_cents'=>'?nonnegative', 'monthly_anchor_day?'=>'?day', 'native'=>'?positive',
+        ],
+        'Route' => [
+            'id'=>'id', 'name'=>'string', 'source_account_id'=>'?account', 'destination_account_id'=>'?account',
+            'fee_cents'=>'?nonnegative', 'fee_bps'=>'?nonnegative', 'settlement_days'=>'?nonnegative',
+            'limit_cents'=>'?nonnegative', 'enabled'=>'bool',
+        ],
+        'FundingLink' => [
+            'id'=>'id', 'debt_id'=>'id', 'bill_id'=>'id', 'occurrence_date'=>'date',
+            'amount_cents'=>'?nonnegative', 'settlement_date'=>'?date', 'state'=>'planned|confirmed|reconciled',
+            'permission'=>'confirmed|conditional|unknown', 'prerequisite_payment_ids?'=>'string[]',
+            'principal_included'=>'bool',
+        ],
+    ];
+
+    private function term(mixed $value, string $type, array $accounts, string $path): void
+    {
+        if ($type[0]==='?') {
+            if ($value===null) return;
+            $type=substr($type,1);
+        }
+        if (str_ends_with($type,'[]')) {
+            $this->check(is_array($value),"Invalid list at $path");
+            foreach ($value as $i=>$item) $this->term($item,substr($type,0,-2),$accounts,"$path.$i");
+            return;
+        }
+        if (isset(self::ARRANGEMENT_FIELDS[$type])) {
+            $this->check($value instanceof \stdClass,"Invalid object at $path");
+            $fields=(array)$value;
+            foreach (self::ARRANGEMENT_FIELDS[$type] as $key=>$child) {
+                $name=rtrim($key,'?');
+                if (!array_key_exists($name,$fields)) {
+                    $this->check($name!==$key,"Missing $path.$name");
+                    continue;
+                }
+                $this->term($fields[$name],$child,$accounts,"$path.$name");
+                unset($fields[$name]);
+            }
+            $this->check(!$fields,"Unexpected field at $path");
+            return;
+        }
+        $valid=match ($type) {
+            'string'=>is_string($value),
+            'id'=>is_string($value) && preg_match('/\S/u',$value),
+            'discovery'=>is_string($value) && preg_match('/^.{0,128}$/usD',$value),
+            'bool'=>is_bool($value),
+            'account'=>is_int($value) && $value>0 && isset($accounts[$value]),
+            'positive'=>is_int($value) && $value>0,
+            'nonnegative'=>is_int($value) && $value>=0,
+            'day'=>is_int($value) && $value>=1 && $value<=31,
+            'bps'=>is_int($value) && $value>=0 && $value<=10000,
+            'zone'=>is_string($value) && in_array($value,\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC),true),
+            'month'=>is_string($value) && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/D',$value),
+            'date'=>is_string($value) && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D',$value,$parts)
+                && checkdate((int)$parts[2],(int)$parts[3],(int)$parts[1]),
+            default=>$type[0]==='=' ? $value===substr($type,1) : in_array($value,explode('|',$type),true),
+        };
+        $this->check($valid,"Invalid $path");
+    }
+
+    private function uniqueTerms(array $rows, string $key='id'): array
+    {
+        $indexed=array_column($rows,null,$key);
+        $this->check(count($indexed)===count($rows),"Duplicate $key");
+        return $indexed;
+    }
+
+    private function validateArrangements(\stdClass $terms, array $ledger): void
+    {
+        $this->term($terms,'Arrangements',array_column($ledger['accounts'],null,'id'),'arrangements');
+        $creditors=$this->uniqueTerms($terms->creditors);
+        $this->uniqueTerms($terms->routes);
+        $this->uniqueTerms($terms->funding_links);
+        foreach (['bills'=>'bills','spending'=>'limits','income'=>'income'] as $list=>$resource) {
+            $this->uniqueTerms($terms->$list);
+            $rows=$ledger[$resource];
+            $native=array_column(is_array($rows) ? $rows : $rows->all(),null,'id');
+            $used=[];
+            foreach ($terms->$list as $row) {
+                $id=$row->native;
+                if ($id===null) {
+                    $this->check($row->account_id===null || !$row->amount_cents || ($list!=='bills' && $row->date===null),"Missing native $list reference");
+                    continue;
+                }
+                $this->check(isset($native[$id]) && !isset($used[$id]),"Invalid native $list reference");
+                $used[$id]=true;
+                $account=$list==='income' ? $native[$id]->account_id : $native[$id]['account'];
+                $this->check($account===null || $account===$row->account_id,"Mismatched $list account");
+            }
+        }
+        $receipts=[];
+        foreach ($terms->bills as $bill) {
+            $this->check(!isset($bill->creditor_id) || isset($creditors[$bill->creditor_id]),'Unknown creditor');
+            foreach ($bill->payments ?? [] as $payment) {
+                $this->check(!isset($receipts[$payment->id]),'Duplicate payment');
+                $receipts[$payment->id]=true;
+            }
+            $plan=$bill->payment_terms ?? null;
+            if (!$plan) continue;
+            $schedule=$this->uniqueTerms($plan->current_schedule);
+            $refs=array_merge(array_column($plan->constraints ?? [],'payment_id'),
+                array_column($plan->recurrence->anchors ?? [],'payment_id'),$plan->total->payment_ids ?? []);
+            foreach ($refs as $id) $this->check(isset($schedule[$id]),'Unknown scheduled payment');
+        }
+        $bills=array_column($terms->bills,null,'id');
+        foreach ($terms->funding_links as $link) {
+            $this->check(isset($bills[$link->bill_id]),'Unknown funding bill');
+            $matches=array_filter($ledger['positions'],static fn($p)=>($p->contract->debt->id ?? null)===$link->debt_id);
+            $this->check(count($matches)===1,'Unknown or ambiguous funding debt');
+            $position=reset($matches);
+            $payments=array_column($position->contract->debt->payment_terms->current_schedule ?? [],'id');
+            foreach ($link->prerequisite_payment_ids ?? [] as $id) {
+                $this->check(in_array($id,$payments,true),'Unknown prerequisite');
+            }
+        }
+        $links=$this->uniqueTerms($terms->reconciliations,'transaction_id');
+        $this->uniqueTerms($terms->reconciliations,'confirmation_id');
+        foreach ($links as $link) {
+            if (str_starts_with($link->confirmation_id,'bill:')) {
+                $this->check(isset($receipts[substr($link->confirmation_id,5)]),'Unknown bill payment');
+            }
+        }
+        foreach ($this->uniqueTerms($terms->evidence,'transaction_id') as $id=>$row) {
+            $this->check(isset($links[$id]),'Evidence without reconciliation');
+        }
     }
 
     public function read(Request $r)
@@ -194,6 +405,8 @@ final class Ledger
         }
         $data['positions']=DB::table('account_positions')->whereIn('account',array_column($accounts,'id'))
             ->orderBy('account')->pluck('details')->map(static fn($v)=>json_decode($v,false,512,JSON_THROW_ON_ERROR))->all();
+        $terms=DB::table('household_arrangements')->where('household',$household)->value('terms');
+        $data['arrangements']=$terms===null ? null : json_decode($terms,false,512,JSON_THROW_ON_ERROR);
         $data+=$this->settlements($data);
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
