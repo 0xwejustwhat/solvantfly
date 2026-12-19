@@ -35,6 +35,23 @@ final class Terms
         $name = 'required|string|max:100';
         $option = ['cents'=>$money, 'fee'=>$fee, 'delay'=>'required|integer|min:0|max:3650', 'expires'=>$day];
         $cycle = ['bill'=>$id, 'date'=>$day];
+        // A single, removable decision binds all components to the same posting.
+        if (!$remove && in_array($kind, ['income_match','income_distinct'], true) && $r->json()->has('parts')) {
+            $input = $r->json()->all();
+            unset($input['kind'], $input['id'], $input['remove']);
+            self::check(!array_diff_key($input, ['journal'=>1,'parts'=>1]));
+            $match = $kind === 'income_match';
+            $rules = ['journal'=>$id, 'parts'=>'required|array|min:2|max:32',
+                'parts.*'=>$match ? 'array:income,date,cents' : 'array:income,date',
+                'parts.*.income'=>$id, 'parts.*.date'=>$day];
+            if ($match) $rules['parts.*.cents'] = $money;
+            validator($input, $rules)->validate();
+            self::check(is_int($input['journal']) && array_is_list($input['parts']));
+            foreach ($input['parts'] as $part) {
+                self::check(is_int($part['income']) && (!$match || is_int($part['cents'])));
+            }
+            return $input;
+        }
         $rules = $remove ? [] : match ($kind) {
             'statement'=>['account'=>$id, 'date'=>$day, 'cents'=>'nullable|integer|min:0|max:99999999999',
                 'source'=>'nullable|integer|min:1'],
@@ -43,7 +60,8 @@ final class Terms
                 'fee'=>$fee, 'start'=>$day, 'end'=>'nullable|date_format:Y-m-d|after_or_equal:start'],
             'cycle'=>$cycle + ['cents'=>$fee, 'cancelled'=>'required|boolean'],
             'allocation'=>$cycle + ['journal'=>$id, 'cents'=>$money],
-            'income_match', 'income_distinct'=>['income'=>$id, 'date'=>$day, 'journal'=>$id],
+            'income_match'=>['income'=>$id, 'date'=>$day, 'journal'=>$id, 'remainder'=>'sometimes|'.$money, 'prior'=>'sometimes|'.$id],
+            'income_distinct'=>['income'=>$id, 'date'=>$day, 'journal'=>$id],
             'offer'=>$option + ['account'=>$id, 'name'=>$name, 'due'=>$day.'|after_or_equal:expires', 'repay'=>$money],
             'route'=>$option + ['source'=>$id, 'target'=>$id.'|different:source'],
             'unknown'=>['name'=>$name, 'detail'=>'required|string|max:1000'],
@@ -111,7 +129,7 @@ final class Terms
                 }
                 $conflict = match ($kind) {
                     'income_match'=>$old['journal'] === $fields['journal'] ||
-                        ($old['income'] === $fields['income'] && $old['date'] === $fields['date']),
+                        (isset($old['income'], $fields['income']) && $old['income'] === $fields['income'] && $old['date'] === $fields['date']),
                     'allocation'=>$old['journal'] === $fields['journal'] && $old['bill'] === $fields['bill']
                         && $old['date'] === $fields['date'],
                     default=>false,
@@ -132,7 +150,25 @@ final class Terms
 
     public static function snapshot($g): array
     {
-        return array_map('array_values', (new self($g))->current());
+        return array_map('array_values', self::expand((new self($g))->current()));
+    }
+
+    private static function expand(array $state): array
+    {
+        foreach (['income_matches','income_distinct'] as $key) {
+            $rows = [];
+            foreach ($state[$key] as $entry) {
+                if (!isset($entry['parts'])) {
+                    $rows[] = $entry;
+                    continue;
+                }
+                $parts = $entry['parts'];
+                unset($entry['parts']);
+                foreach ($parts as $part) $rows[] = $entry + $part + ['grouped'=>true];
+            }
+            $state[$key] = $rows;
+        }
+        return $state;
     }
 
     private array $accounts = [];
@@ -185,7 +221,9 @@ final class Terms
         $journals = array_column($data['journals'], null, 'id');
         $accounts = array_column($data['accounts'], null, 'id');
         foreach ($data['income_matches'] as $m) {
-            $closed[$m['income']][$m['date']] = $used[$m['journal']] = true;
+            $used[$m['journal']] = true;
+            if (isset($m['prior'])) $used[$m['prior']] = true;
+            if (!isset($m['remainder'])) $closed[$m['income']][$m['date']] = true;
             $aliases[$m['income']][self::label($journals[$m['journal']]['name'])] = true;
         }
         foreach ($data['income_distinct'] as $m) {
@@ -267,6 +305,20 @@ final class Terms
     /** false = invalid; null = no posting; string = fingerprint of accepted native evidence. */
     private function validateLink(string $kind, array $f): string|false|null
     {
+        if (isset($f['parts'])) {
+            $proof = [];
+            $total = 0;
+            foreach ($f['parts'] as $part) {
+                $link = $this->validateLink($kind, ['journal'=>$f['journal']] + $part);
+                if (!$link) return false;
+                $cents = $part['cents'] ?? 0;
+                $total += $cents;
+                $proof[] = [$link, $cents];
+            }
+            $amount = $this->journals[$f['journal']]->transactions->max('amount');
+            if ($kind === 'income_match' && bccomp((string)$total, bcmul((string)$amount, '100', 0), 0) !== 0) return false;
+            return hash('sha256', json_encode($proof, JSON_THROW_ON_ERROR));
+        }
         if (isset($f['account']) && !$this->asset($f['account'], in_array($kind, ['card','statement'], true))) {
             return false;
         }
@@ -313,6 +365,18 @@ final class Terms
             $legs[0]->account_id, $legs[1]->account_id, $amount];
         $facts[] = [$kind, $f['date']];
         if ($deposit) {
+            if (isset($f['remainder'])) {
+                if (isset($f['prior']) || (int)bcmul((string)$amount, '100', 0) + $f['remainder'] !== (int)$inc->cents) return false;
+                $facts[] = $f['remainder'];
+            }
+            if (isset($f['prior'])) {
+                if ($f['prior'] === $f['journal']) return false;
+                $link = $this->validateLink($kind, ['income'=>$f['income'], 'date'=>$f['date'], 'journal'=>$f['prior']]);
+                if (!$link) return false;
+                $first = $this->journals[$f['prior']]->transactions->max('amount');
+                if ((int)bcmul(bcadd((string)$first, (string)$amount, 2), '100', 0) !== (int)$inc->cents) return false;
+                $facts[] = $link;
+            }
             $facts[] = [$inc->id, $inc->account_id, $inc->name, $inc->cents, $inc->due, $inc->repeat, $inc->end_date];
         } else {
             $facts[] = [$b->id, $b->name, $b->amount_min, $b->amount_max, $b->date->toDateString(),
@@ -336,16 +400,25 @@ final class Terms
                 || ($previous['end'] && $previous['end'] < $card['start']), 'Card periods overlap');
             $previous = $card;
         }
-        $matched = $deposits = [];
+        $deposits = [];
+        foreach ($state['income_matches'] as $entry) {
+            self::check(!isset($deposits[$entry['journal']]), 'Posting already applied');
+            $deposits[$entry['journal']] = true;
+            if (isset($entry['prior'])) {
+                self::check(!isset($deposits[$entry['prior']]), 'Posting already applied');
+                $deposits[$entry['prior']] = true;
+            }
+        }
+        $state = self::expand($state);
+        $matched = [];
         foreach ($state['income_matches'] as $m) {
-            self::check(!isset($matched[$m['income']][$m['date']]) && !isset($deposits[$m['journal']]), 'Already matched');
-            $matched[$m['income']][$m['date']] = $m['journal'];
-            $deposits[$m['journal']] = true;
+            self::check(!isset($matched[$m['income']][$m['date']]), 'Already matched');
+            $matched[$m['income']][$m['date']] = [$m['journal'], $m['prior'] ?? null];
         }
         $distinct = [];
         foreach ($state['income_distinct'] as $m) {
             $key = $m['journal'].':'.$m['income'].':'.$m['date'];
-            self::check(!isset($distinct[$key]) && ($matched[$m['income']][$m['date']] ?? null) !== $m['journal'], 'Conflicting deposit decision');
+            self::check(!isset($distinct[$key]) && !in_array($m['journal'], $matched[$m['income']][$m['date']] ?? [], true), 'Conflicting deposit decision');
             $distinct[$key] = true;
         }
         $due = $remaining = $splits = [];
