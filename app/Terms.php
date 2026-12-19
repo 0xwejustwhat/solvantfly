@@ -138,52 +138,91 @@ final class Terms
     private array $accounts = [];
     private array $bills = [];
     private array $journals = [];
-    // Review is not settlement. Derive candidates from the same native rows
-    // regardless of the order or channel through which they were entered.
-    public static function depositReview(array $data): array
+    // Comparison keys only. Keep the actual descriptors on the journals.
+    public static function label(string $text): string
     {
-        $review = $closed = $used = $distinct = [];
+        $text = preg_replace('/\b(?:ach|pos|eft)\b/iu', '', $text);
+        return preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower($text));
+    }
+
+    public static function similar(string $a, string $b): bool
+    {
+        return ($a !== '' && $a === $b) || (mb_strlen($a) >= 4 && str_contains($b, $a))
+            || (mb_strlen($b) >= 4 && str_contains($a, $b));
+    }
+
+    // Seek directly to a bounded range. Always clip from the original anchor.
+    public static function dates(string $start, ?string $end, string $repeat, int $skip,
+        string $from, string $through, bool &$incomplete): \Generator
+    {
+        $through = min($through, $end ?? $through);
+        if ($start > $through || $from > $through) return;
+        if ($repeat === 'once') {
+            if ($start >= $from) yield $start;
+            return;
+        }
+        $anchor = CarbonImmutable::parse($start, 'UTC');
+        $first = CarbonImmutable::parse(max($from, $start), 'UTC');
+        $days = ['daily'=>1, 'weekly'=>7, 'biweekly'=>14][$repeat] ?? 0;
+        $months = ['monthly'=>1, 'quarterly'=>3, 'half-year'=>6, 'yearly'=>12][$repeat] ?? 0;
+        if ((!$days && !$months) || $skip < 0) {
+            $incomplete = true;
+            return;
+        }
+        $offset = $days ? (int)$anchor->diffInDays($first) : ($first->year-$anchor->year)*12 + $first->month-$anchor->month;
+        $step = ($days ?: $months) * (1+$skip);
+        for ($i = intdiv($offset, $step)*$step; ; $i += $step) {
+            $date = ($days ? $anchor->addDays($i) : $anchor->addMonthsNoOverflow($i))->toDateString();
+            if (strlen($date) !== 10 || $date > $through) return;
+            if ($date >= $from) yield $date;
+        }
+    }
+
+    // A prior confirmed alias may broaden discovery, never settle another cycle.
+    public static function depositReview(array $data, bool &$incomplete = false): array
+    {
+        $review = $closed = $used = $distinct = $aliases = [];
+        $journals = array_column($data['journals'], null, 'id');
+        $accounts = array_column($data['accounts'], null, 'id');
         foreach ($data['income_matches'] as $m) {
             $closed[$m['income']][$m['date']] = $used[$m['journal']] = true;
+            $aliases[$m['income']][self::label($journals[$m['journal']]['name'])] = true;
         }
         foreach ($data['income_distinct'] as $m) {
             $distinct[$m['journal']][$m['income']][$m['date']] = true;
         }
-        $compact = static fn($s) => preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower($s));
-        foreach ($data['journals'] as $j) {
-            if ($j['type'] !== 'Deposit' || isset($used[$j['id']]) || $j['currency'] !== 'USD') continue;
+        $budget = 20000;
+        foreach ($journals as $j) {
+            if ($j['type'] !== 'Deposit' || isset($used[$j['id']])) continue;
             $legs = array_column($j['legs'], 'cents', 'account');
+            $amount = $legs ? max($legs) : 0;
+            $destination = array_search($amount, $legs, true);
+            if (($accounts[$destination]['role'] ?? null) === 'ccAsset') continue;
+            if ($j['currency'] !== 'USD' || count($legs) !== 2 || $amount <= 0 || array_sum($legs) !== 0) {
+                $incomplete = true;
+                continue;
+            }
             $posted = CarbonImmutable::parse($j['date'], 'UTC');
-            $description = $compact($j['name']);
+            $description = self::label($j['name']);
             foreach ($data['income'] as $inc) {
-                $amount = $legs[$inc->account_id] ?? 0;
-                if ($amount <= 0) continue;
-                // Account and nearby timing alone warrant review, not settlement.
-                // Recognizable names extend the search even with bank affixes.
-                $expected = $compact($inc->name);
-                $recognizable = ($expected !== '' && $description === $expected)
-                    || (mb_strlen($expected) >= 4 && str_contains($description, $expected))
-                    || (mb_strlen($description) >= 4 && str_contains($expected, $description));
-                // Include shifted postings without consuming another cycle.
-                if ($inc->repeat === 'once') {
-                    $day = $inc->due;
-                    $distance = $posted->diffInDays(CarbonImmutable::parse($day, 'UTC'), true);
-                    if (!$recognizable && $distance > 3) continue;
-                } else {
-                    $day = null;
-                    $window = $recognizable ? ['weekly'=>6,'biweekly'=>13,'monthly'=>30][$inc->repeat] : 3;
-                    for ($i=0; $i <= $window; ++$i) {
-                        foreach ($i && $i <= 3 ? [-$i,$i] : [-$i] as $shift) {
-                            $date = $posted->addDays($shift)->toDateString();
-                            if (self::occurs($date, $inc->due, $inc->end, $inc->repeat)) {
-                                $day = $date;
-                                break 2;
-                            }
-                        }
-                    }
+                if (--$budget < 0) {
+                    $incomplete = true;
+                    return $review;
                 }
-                if (!$day || isset($closed[$inc->id][$day]) || isset($distinct[$j['id']][$inc->id][$day])) continue;
-                $review[] = ['income'=>$inc->id, 'date'=>$day, 'journal'=>$j['id']];
+                $known = self::similar(self::label($inc->name), $description) || isset($aliases[$inc->id][$description]);
+                // Timing alone can identify a possibility even when every other field changed.
+                $near = abs($amount - $inc->cents) <= 1;
+                $span = $known || $near ? 16 : ($destination === $inc->account_id ? 10 : 7);
+                $from = $posted->subDays($span)->toDateString();
+                $through = $posted->addDays($span)->toDateString();
+                if ($inc->repeat === 'once' && ($known || $near)) $from = $through = $inc->due;
+                $found = false;
+                foreach (self::dates($inc->due, $inc->end, $inc->repeat, 0, $from, $through, $incomplete) as $day) {
+                    $found = true;
+                    if (isset($closed[$inc->id][$day]) || isset($distinct[$j['id']][$inc->id][$day])) continue;
+                    $review[] = ['income'=>$inc->id, 'date'=>$day, 'journal'=>$j['id']];
+                }
+                if (!$found) $incomplete = true;
             }
         }
         return $review;
@@ -221,22 +260,8 @@ final class Terms
     // standing anchor, not from an already shortened February occurrence.
     private static function occurs(string $date, string $start, ?string $end, string $repeat, int $skip = 0): bool
     {
-        if ($date < $start || ($end && $date > $end) || $skip < 0) {
-            return false;
-        }
-        if ($repeat === 'once') {
-            return $date === $start;
-        }
-        $anchor = CarbonImmutable::parse($start, 'UTC');
-        $due = CarbonImmutable::parse($date, 'UTC');
-        $days = ['daily'=>1, 'weekly'=>7, 'biweekly'=>14][$repeat] ?? null;
-        if ($days) {
-            return (int)$anchor->diffInDays($due) % ($days * (1 + $skip)) === 0;
-        }
-        $period = ['monthly'=>1, 'quarterly'=>3, 'half-year'=>6, 'yearly'=>12][$repeat] ?? null;
-        $months = ($due->year - $anchor->year) * 12 + $due->month - $anchor->month;
-        return $period && $months % ($period * (1 + $skip)) === 0
-            && $anchor->addMonthsNoOverflow($months)->toDateString() === $date;
+        $incomplete = false;
+        return self::dates($start, $end, $repeat, $skip, $date, $date, $incomplete)->valid();
     }
 
     /** false = invalid; null = no posting; string = fingerprint of accepted native evidence. */
@@ -277,7 +302,8 @@ final class Terms
         if ($deposit) {
             $inc = $this->income[$f['income']] ??= DB::table('expected_deposits')->where('id', $f['income'])
                 ->whereIn('account_id', $this->group->accounts()->select('accounts.id'))->first();
-            if (!$inc || $inc->account_id !== $legs[1]->account_id || !self::occurs($f['date'], $inc->due, $inc->end_date, $inc->repeat)) {
+            if (!$inc || !$this->asset($inc->account_id) || !$this->asset($legs[1]->account_id)
+                || !self::occurs($f['date'], $inc->due, $inc->end_date, $inc->repeat)) {
                 return false;
             }
         } elseif ($j->bill_id && (int)$j->bill_id !== $f['bill']) {
@@ -285,8 +311,15 @@ final class Terms
         }
         $facts = [$j->id, $j->date->toDateString(), $j->description, $j->bill_id,
             $legs[0]->account_id, $legs[1]->account_id, $amount];
-        if ($kind === 'income_distinct') {
-            $facts[] = [$inc->name, $inc->cents, $inc->due, $inc->repeat, $inc->end_date];
+        $facts[] = [$kind, $f['date']];
+        if ($deposit) {
+            $facts[] = [$inc->id, $inc->account_id, $inc->name, $inc->cents, $inc->due, $inc->repeat, $inc->end_date];
+        } else {
+            $facts[] = [$b->id, $b->name, $b->amount_min, $b->amount_max, $b->date->toDateString(),
+                $b->end_date?->toDateString(), $b->repeat_freq, $b->skip,
+                DB::table('bill_sources')->where('bill_id',$b->id)->value('account_id'), $f['cents'],
+                DB::table('ledger_terms')->where(['household'=>$this->group->id, 'kind'=>'cycle'])
+                    ->where('fields->bill', (string)$b->id)->where('fields->date', $f['date'])->value('fields')];
         }
         return hash('sha256', json_encode($facts, JSON_THROW_ON_ERROR));
     }

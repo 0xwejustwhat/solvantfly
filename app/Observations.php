@@ -133,28 +133,15 @@ final class Observations
         $repo->setUserGroup($g);
         $d += ['journal'=>null,'created_journal'=>false,'links'=>'[]','question'=>null];
         $journal = null;
-        $incomeLink = null;
         if ($old?->journal) {
             $journal = $g->transactionJournals()->find($old->journal);
-            // A date-only correction of the same observed deposit does not
-            // change which expected paycheck was paid. Retain only a live link.
-            if ($journal && $old->created_journal && $d['status']==='posted' && $d['cents']>0
-                && $old->account===$d['account'] && $old->name===$d['name']
-                && $old->cents===$d['cents'] && $old->date!==$d['date']) {
-                $links = json_decode($old->links,true,flags:JSON_THROW_ON_ERROR);
-                foreach (Terms::snapshot($g)['income_matches'] as $match) {
-                    if ($match['journal']===$journal->id && $links==[['kind'=>'income_match'] + $match]) {
-                        $incomeLink = $match;
-                    }
-                }
-            }
             self::unlink($r, $old);
             if (!$same || $d['status'] !== 'posted') {
                 if ($journal && $old->created_journal) {
                     $group = $journal->transactionGroup;
                     self::check($group && $group->transactionJournals()->count() === 1
                         && self::matches($journal,(array)$old) && !$journal->transactions->contains('reconciled',true)
-                        && !$journal->bill_id && !self::settled(Terms::snapshot($g),$journal->id),
+                        && !$journal->bill_id,
                         'Check the edited payment before changing it');
                     $repo->destroy($group);
                     Preferences::mark();
@@ -168,14 +155,14 @@ final class Observations
             }
         }
         if ($d['status'] === 'posted') {
-            if (!$initial && !$incomeLink) $journal ??= self::findJournal($g,$d);
+            if (!$initial) $journal ??= self::findJournal($g,$d);
             if (!$journal && $d['status'] === 'posted') {
                 $journal = self::post($r,$repo,$d);
                 $d['created_journal'] = true;
             }
             if ($journal) {
                 $d['journal'] = $journal->id;
-                self::allocate($r,$journal,$d,$splits,$incomeLink);
+                if ($splits) self::allocate($r,$journal,$d,$splits);
             } else self::check(!$splits,'Clarify the recorded payment before splitting it');
         }
         self::rows($g)->updateOrInsert(['household'=>$g->id,'reference'=>$ref],$d);
@@ -280,63 +267,17 @@ final class Observations
         return $months && $delta % ($months*($skip+1)) === 0 && $anchor->addMonthsNoOverflow($delta)->toDateString() === $day;
     }
 
-    private static function allocate(Request $r, $journal, array &$d, array $splits, ?array $incomeLink): void
+    // Only an explicit breakdown establishes the occurrence. Even exact
+    // date, amount and descriptor matches can be a different payment.
+    private static function allocate(Request $r, $journal, array &$d, array $splits): void
     {
         $g = $r->user()->userGroup;
         $state = Terms::snapshot($g);
-        if ($journal->bill_id || self::settled($state,$journal->id) || $journal->transactionType->type === 'Transfer') {
-            self::check(!$splits,'Review the existing settlement before splitting it');
-            return;
-        }
-        $commands = [];
-        $name = self::label($d['name']);
-        $day = $d['date'];
-        if ($incomeLink) {
-            $commands[] = ['kind'=>'income_match','income'=>$incomeLink['income'],'date'=>$incomeLink['date']];
-        } elseif ($splits) {
-            foreach ($splits as $split) $commands[] = ['kind'=>'allocation'] + $split;
-        } elseif ($d['cents'] < 0) {
-            foreach ($g->bills()->where('active',true)->get() as $bill) {
-                if (self::label($bill->name) !== $name || $bill->transactionCurrency->code !== 'USD') continue;
-                $source = DB::table('bill_sources')->where('bill_id',$bill->id)->first();
-                if ($source?->account_id !== $d['account']) continue;
-                if (!self::occurs($bill->date->toDateString(),$bill->end_date?->toDateString(),$bill->repeat_freq,(int)$bill->skip,$day)) continue;
-                $amount = (int)bcmul($bill->amount_max,'100',0);
-                foreach ($state['cycles'] as $cycle) {
-                    if ($cycle['bill'] === $bill->id && $cycle['date'] === $day) $amount = $cycle['cents'] ?? $amount;
-                }
-                foreach ($state['allocations'] as $a) {
-                    if ($a['bill'] === $bill->id && $a['date'] === $day) $amount -= $a['cents'];
-                }
-                if ($amount !== -$d['cents']) {
-                    self::ask($d,'How much of this payment goes toward the bill?');
-                    return;
-                }
-                $commands[] = ['kind'=>'allocation','bill'=>$bill->id,'date'=>$day,'cents'=>$amount];
-            }
-        } else {
-            foreach (DB::table('expected_deposits')->where('account_id',$d['account'])->get() as $income) {
-                if (self::label($income->name) !== $name || !self::occurs($income->due,$income->end_date,$income->repeat,0,$day)) continue;
-                foreach ($state['income_distinct'] as $other) {
-                    if ($other['journal'] === $journal->id && $other['income'] === $income->id && $other['date'] === $day) continue 2;
-                }
-                foreach ($state['income_matches'] as $match) {
-                    if ($match['income'] === $income->id && $match['date'] === $day) continue 2;
-                }
-                if ($income->cents !== $d['cents']) {
-                    self::ask($d,'Does this deposit replace the income you expected?');
-                    return;
-                }
-                $commands[] = ['kind'=>'income_match','income'=>$income->id,'date'=>$day];
-            }
-        }
-        if (!$splits && count($commands)>1) {
-            self::ask($d,'Which expected payment does this transaction cover?');
-            return;
-        }
+        self::check(!self::settled($state,$journal->id), 'Review the existing settlement before splitting it');
         $links = [];
-        foreach ($commands as $body) {
-            $key = $body['kind'] === 'allocation' ? 'allocations' : 'income_matches';
+        foreach ($splits as $split) {
+            $body = ['kind'=>'allocation'] + $split;
+            $key = 'allocations';
             self::term($r,$body + ['journal'=>$journal->id]);
             $after = Terms::snapshot($g);
             $prior = array_column($state[$key],'id');

@@ -54,7 +54,14 @@ final class Ledger
                 $r->user()->userGroup->bills()->findOrFail($id);
                 DB::table('bill_sources')->updateOrInsert(['bill_id'=>$id],['account_id'=>$this->source($r),'free_alternative'=>$r->input('free_alternative'),'consequence'=>$r->input('consequence'),'partial'=>$r->boolean('partial')]);
             }
-            $rev=$this->capture($r)['revision'];
+            $after=$this->capture($r);
+            // A correction must not silently reactivate an earlier decision
+            // if the old values are later restored. Keep its original pin.
+            foreach (['income_matches','income_distinct','allocations'] as $list) {
+                $lost = array_diff(array_column($before[$list], 'id'), array_column($after[$list], 'id'));
+                if ($lost) DB::table('ledger_terms')->where('household',$h)->whereIn('id',$lost)->delete();
+            }
+            $rev=$after['revision'];
             DB::table('ledger_receipts')->insert($scope+['fingerprint'=>$hash,'revision'=>$rev]);
             return response()->json(['revision'=>$rev]);
         });
@@ -407,7 +414,8 @@ final class Ledger
             ->orderBy('account')->pluck('details')->map(static fn($v)=>json_decode($v,false,512,JSON_THROW_ON_ERROR))->all();
         $terms=DB::table('household_arrangements')->where('household',$household)->value('terms');
         $data['arrangements']=$terms===null ? null : json_decode($terms,false,512,JSON_THROW_ON_ERROR);
-        $data['income_review'] = Terms::depositReview($data);
+        $data['review_incomplete'] = false;
+        $data['income_review'] = Terms::depositReview($data, $data['review_incomplete']);
         // A prior question about an observed deposit is not current evidence
         // once its candidate was resolved or the expectation changed.
         $open = array_column($data['income_review'], 'journal');
@@ -425,7 +433,7 @@ final class Ledger
         return $data;
     }
 
-    private function settlements(array $data): array
+    private function settlements(array &$data): array
     {
         $bills=array_column($data['bills'],null,'id');
         $remaining=$linked=$review=[];
@@ -438,28 +446,69 @@ final class Ledger
             $day=$a['date'];
             $remaining[$id][$day]=max(0,($remaining[$id][$day] ?? $bills[$id]['max'])-$a['cents']);
         }
+        // A native bill reference establishes the occurrence only when the
+        // agreement itself has exactly one date and all linked amounts fit.
+        $pending = $totals = $single = $candidates = [];
         foreach ($data['journals'] as $j) {
-            $id=$j['bill'];
-            if (!$id || isset($linked[$j['id']]) || empty($bills[$id]['active']) || $j['type']!=='Withdrawal') continue;
-            $b=$bills[$id];
-            $day=$b['date'];
-            // A native link names a bill, not a cycle. Only infer a unique occurrence.
-            $anchor=\Carbon\CarbonImmutable::parse($day,'UTC');
-            $step=1+$b['skip'];
-            $next=match ($b['repeat']) {
-                'weekly'=>$anchor->addWeeks($step),
-                'monthly','quarterly','half-year','yearly'=>$anchor->addMonthsNoOverflow($step*['monthly'=>1,'quarterly'=>3,'half-year'=>6,'yearly'=>12][$b['repeat']]),
-                default=>null,
-            };
-            $amount=-min(array_column($j['legs'],'cents'));
-            $due=$remaining[$id][$day] ?? $b['max'];
-            if (!$next || !$b['end'] || $b['end'] >= $next->toDateString() || $b['end'] < $day
-                || $j['currency']!==$b['currency'] || $amount<=0 || $amount>$due) {
-                $review[]=['journal'=>$j['id'],'bill'=>$id,'date'=>$j['date'],'cents'=>$amount];
+            if ($j['type'] !== 'Withdrawal' || isset($linked[$j['id']])) continue;
+            $legs = array_column($j['legs'], 'cents', 'account');
+            if ($j['currency'] !== 'USD' || count($legs) !== 2 || min($legs) >= 0 || array_sum($legs) !== 0) {
+                $data['review_incomplete'] = true;
                 continue;
             }
-            $remaining[$id][$day]=$due-$amount;
+            $amount = -min($legs);
+            $source = array_search(-$amount, $legs, true);
+            $pending[] = [$j, $amount, $source];
+            if ($id = $j['bill']) {
+                $totals[$id] = ($totals[$id] ?? 0) + $amount;
+                $b = $bills[$id] ?? null;
+                if (!$b || !$b['active'] || $b['currency'] !== $j['currency'] || $source !== $b['account']) {
+                    $single[$id] = false;
+                } elseif (!isset($single[$id])) {
+                    $dates = Terms::dates($b['date'], $b['end'], $b['repeat'], $b['skip'],
+                        $b['date'], '9999-12-31', $data['review_incomplete']);
+                    $single[$id] = $dates->valid();
+                    $dates->next();
+                    if ($dates->valid()) $single[$id] = false;
+                }
+            }
         }
-        return ['bill_remaining'=>(object)$remaining,'bill_review'=>$review];
+        foreach ($totals as $id=>$total) {
+            if (!$single[$id]) continue;
+            $day = $bills[$id]['date'];
+            $due = $remaining[$id][$day] ?? $bills[$id]['max'];
+            if ($total <= $due) $remaining[$id][$day] = $due - $total;
+            else $single[$id] = false;
+        }
+        $budget = 20000;
+        foreach ($pending as [$j, $amount, $source]) {
+            $id = $j['bill'];
+            if ($id && $single[$id]) continue;
+            if ($id) $review[] = ['journal'=>$j['id'], 'bill'=>$id, 'date'=>$j['date'], 'cents'=>$amount];
+            $posted = \Carbon\CarbonImmutable::parse($j['date'], 'UTC');
+            foreach ($bills as $b) {
+                if (--$budget < 0) {
+                    $data['review_incomplete'] = true;
+                    break 2;
+                }
+                if (!$b['active'] || $b['currency'] !== $j['currency'] || ($id && $id !== $b['id'])) continue;
+                $related = $id || Terms::similar(Terms::label($j['name']), Terms::label($b['name']));
+                if (!$related && ($source !== $b['account'] || $amount !== $b['max'])) continue;
+                $from = $posted->subDays(90)->toDateString();
+                $through = $posted->addDays(90)->toDateString();
+                if ($b['date'] < $from || !$b['end'] || $b['end'] > $through) $data['review_incomplete'] = true;
+                foreach (Terms::dates($b['date'], $b['end'], $b['repeat'], $b['skip'], $from, $through,
+                    $data['review_incomplete']) as $day) {
+                    if (--$budget < 0) {
+                        $data['review_incomplete'] = true;
+                        break 3;
+                    }
+                    $due = $remaining[$b['id']][$day] ?? $b['max'];
+                    if ($due <= 0) continue;
+                    $candidates[] = ['journal'=>$j['id'], 'bill'=>$b['id'], 'date'=>$day, 'cents'=>min($amount, $due)];
+                }
+            }
+        }
+        return ['bill_remaining'=>(object)$remaining,'bill_review'=>$review,'bill_candidates'=>$candidates];
     }
 }
