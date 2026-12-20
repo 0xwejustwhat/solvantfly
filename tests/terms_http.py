@@ -41,7 +41,7 @@ def run(server):
     day = '2028-05-10'
     bill = post(dict(name='Dues', date=day, amount_min='75.00', amount_max='75.00', active=True,
                      currency_code='USD', repeat_freq='monthly', account_id=bank), 'bills')['bills'][0]['id']
-    post(dict(kind='statement', account=card, source=bank, date=day, cents=6200))
+    post(dict(kind='statement', account=card, source=bank, date='2028-04-29', cents=6200))
     election = dict(kind='election', bill=bill, date=day, cutoff='2028-05-09T15:15', first=3100,
                     second='2028-05-16', amounts=[3100, 4100], dates=['2028-05-16', '2028-05-18'])
     payoff = dict(kind='payoff', account=card, date=day, time='13:25', minimum=None,

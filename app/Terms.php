@@ -444,7 +444,9 @@ final class Terms
         }
         foreach ($state['payoffs'] as $p) {
             $s = $statements[$p['account']] ?? null;
-            self::check($s && $s['date'] === $p['date'], 'Payoff must match the current statement');
+            $due = $this->accounts[$p['account']]->accountMeta->firstWhere('name', 'cc_monthly_payment_date')?->data;
+            self::check($s && $s['date'] <= $p['date'] && $due && substr($due, 0, 10) === $p['date'],
+                'Payoff must follow the statement observation and match the account deadline');
             self::check(!isset($p['minimum'], $s['cents']) || $p['minimum'] <= $s['cents']);
         }
         $cards = $state['cards'];
