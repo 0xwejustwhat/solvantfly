@@ -14,6 +14,7 @@ use Illuminate\Validation\ValidationException;
 final class Terms
 {
     private const LISTS = [
+        'election'=>'elections', 'payoff'=>'payoffs', 'tender'=>'tenders', 'provision'=>'provisions',
         'statement'=>'statements', 'card'=>'cards', 'cycle'=>'cycles', 'allocation'=>'allocations', 'offer'=>'offers',
         'route'=>'routes', 'income_match'=>'income_matches', 'income_distinct'=>'income_distinct', 'unknown'=>'unknowns',
     ];
@@ -35,6 +36,9 @@ final class Terms
         $name = 'required|string|max:100';
         $option = ['cents'=>$money, 'fee'=>$fee, 'delay'=>'required|integer|min:0|max:3650', 'expires'=>$day];
         $cycle = ['bill'=>$id, 'date'=>$day];
+        $cutoff = 'required|date_format:Y-m-d\TH:i|after:0000-12-31';
+        $days = 'required|integer|min:0|max:3650';
+        $list = 'required|array|min:1|max:128';
         // A single, removable decision binds all components to the same posting.
         if (!$remove && in_array($kind, ['income_match','income_distinct'], true) && $r->json()->has('parts')) {
             $input = $r->json()->all();
@@ -53,6 +57,15 @@ final class Terms
             return $input;
         }
         $rules = $remove ? [] : match ($kind) {
+            'election'=>$cycle + ['cutoff'=>$cutoff, 'first'=>$money, 'second'=>$day,
+                'amounts'=>$list, 'dates'=>$list],
+            'payoff'=>['account'=>$id, 'date'=>$day, 'time'=>'required|date_format:H:i',
+                'minimum'=>'nullable|integer|min:0|max:99999999999', 'close'=>$day, 'due'=>$day.'|after:close',
+                'release_min'=>$days, 'release_max'=>$days.'|gte:release_min', 'available'=>$fee, 'observed'=>$day],
+            'tender'=>$cycle + ['cutoff'=>$cutoff, 'cards'=>$list, 'fee'=>$fee,
+                'stops'=>'nullable|boolean', 'continuous'=>'required|boolean'],
+            'provision'=>['account'=>$id, 'source'=>$id.'|different:account', 'use'=>'required|in:cash,food',
+                'date'=>$day, 'cents'=>$money, 'reload'=>$fee, 'reload_day'=>'required|integer|min:1|max:31'],
             'statement'=>['account'=>$id, 'date'=>$day, 'cents'=>'nullable|integer|min:0|max:99999999999',
                 'source'=>'nullable|integer|min:1'],
             'card'=>['account'=>$id, 'limit'=>'nullable|integer|min:0|max:99999999999',
@@ -75,12 +88,29 @@ final class Terms
                 continue;
             }
             self::check(match (true) {
+                $type === $list=>is_array($value) && array_is_list($value) && count($value) <= 128,
                 str_contains($type, 'integer')=>is_int($value),
                 str_contains($type, 'boolean')=>is_bool($value),
                 default=>is_string($value) && !str_contains($value, "\0"),
             });
         }
         $fields = validator($input, $rules)->validate();
+        if ($remove) return [];
+        foreach (['amounts'=>$money, 'dates'=>$day.'|after:date', 'cards'=>$id] as $key=>$rule) {
+            if (!isset($fields[$key])) continue;
+            foreach ($fields[$key] as $item) {
+                self::check($key === 'dates' ? is_string($item) : is_int($item));
+            }
+            validator($fields, [$key.'.*'=>$rule.'|distinct:strict'])->validate();
+        }
+        if ($kind === 'election') {
+            self::check(substr($fields['cutoff'], 0, 10) <= $fields['date']
+                && in_array($fields['first'], $fields['amounts'], true)
+                && in_array($fields['second'], $fields['dates'], true));
+        }
+        if ($kind === 'payoff') $fields += ['minimum'=>null];
+        if ($kind === 'tender') $fields += ['stops'=>null];
+        if ($kind === 'provision' && $fields['use'] === 'cash') self::check($fields['reload'] === 0);
         if (!$remove && $kind === 'card') {
             $fields += ['end'=>null, 'limit'=>null, 'apr'=>null];
         }
@@ -331,13 +361,16 @@ final class Terms
             if ($kind === 'income_match' && bccomp((string)$total, bcmul((string)$amount, '100', 0), 0) !== 0) return false;
             return hash('sha256', json_encode($proof, JSON_THROW_ON_ERROR));
         }
-        if (isset($f['account']) && !$this->asset($f['account'], in_array($kind, ['card','statement'], true))) {
+        if (isset($f['account']) && !$this->asset($f['account'], in_array($kind, ['card','statement','payoff'], true))) {
             return false;
         }
-        if ($kind === 'statement' && isset($f['source']) && !$this->asset($f['source'])) {
+        foreach ($f['cards'] ?? [] as $card) {
+            if (!$this->asset($card, true)) return false;
+        }
+        if (isset($f['source']) && !$this->asset($f['source'])) {
             return false;
         }
-        if ($kind === 'route' && !($this->asset($f['source']) && $this->asset($f['target']))) {
+        if ($kind === 'route' && !$this->asset($f['target'])) {
             return false;
         }
         if (isset($f['bill'])) {
@@ -404,6 +437,16 @@ final class Terms
     {
         $accounts = array_column($state['statements'], 'account');
         self::check(count($accounts) === count(array_unique($accounts)), 'Edit the existing current statement');
+        $statements = array_column($state['statements'], null, 'account');
+        foreach (['payoffs','provisions'] as $list) {
+            $ids = array_column($state[$list], 'account');
+            self::check(count($ids) === count(array_unique($ids)), 'Edit the existing account terms');
+        }
+        foreach ($state['payoffs'] as $p) {
+            $s = $statements[$p['account']] ?? null;
+            self::check($s && $s['date'] === $p['date'], 'Payoff must match the current statement');
+            self::check(!isset($p['minimum'], $s['cents']) || $p['minimum'] <= $s['cents']);
+        }
         $cards = $state['cards'];
         usort($cards, fn($a, $b)=>[$a['account'], $a['start']] <=> [$b['account'], $b['start']]);
         $previous = null;
@@ -437,6 +480,19 @@ final class Terms
         foreach ($state['cycles'] as $c) {
             self::check(!isset($due[$c['bill']][$c['date']]), 'Duplicate cycle');
             $due[$c['bill']][$c['date']] = $c['cancelled'] ? 0 : $c['cents'];
+        }
+        foreach (['elections','tenders'] as $list) {
+            $seen = [];
+            foreach ($state[$list] as $term) {
+                ['bill'=>$bill, 'date'=>$date] = $term;
+                self::check(!isset($seen[$bill][$date]), 'Edit the existing occurrence terms');
+                $seen[$bill][$date] = true;
+                if ($list === 'elections') {
+                    // Bound every option by the original total, not the unpaid remainder.
+                    $total = $due[$bill][$date] ?? bcmul((string)$this->bills[$bill]->amount_max, '100', 0);
+                    self::check(max($term['amounts']) < $total, 'Split must leave a second payment');
+                }
+            }
         }
         foreach ($state['allocations'] as $a) {
             ['bill'=>$bill, 'date'=>$date, 'journal'=>$journal, 'cents'=>$cents] = $a;
