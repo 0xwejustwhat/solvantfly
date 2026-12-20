@@ -254,9 +254,21 @@ final class Terms
                 $from = $posted->subDays($span)->toDateString();
                 $through = $posted->addDays($span)->toDateString();
                 if ($inc->repeat === 'once' && ($known || $near)) $from = $through = $inc->due;
-                $found = false;
-                foreach (self::dates($inc->due, $inc->end, $inc->repeat, 0, $from, $through, $incomplete) as $day) {
-                    $found = true;
+                // A larger receipt may include several installments, even a
+                // reduced last one. Amount guides discovery only, not closure.
+                $target = min(6, max(1, (int) round($amount / max(1, $inc->cents))));
+                $found = 0;
+                $recurring = $inc->repeat !== 'once';
+                if ($recurring && $inc->due < $from) $incomplete = true;
+                $stop = $recurring ? ($inc->end ?? '9999-12-31') : $through;
+                foreach (self::dates($inc->due, $inc->end, $inc->repeat, 0, $from, $stop, $incomplete) as $day) {
+                    // Probe one occurrence beyond discovery. Even a nonempty
+                    // list is not exhaustive when the series continues.
+                    if ($day > $through && (!$found || $found >= $target)) {
+                        $incomplete = true;
+                        break;
+                    }
+                    ++$found;
                     if (isset($closed[$inc->id][$day]) || isset($distinct[$j['id']][$inc->id][$day])) continue;
                     $review[] = ['income'=>$inc->id, 'date'=>$day, 'journal'=>$j['id']];
                 }
