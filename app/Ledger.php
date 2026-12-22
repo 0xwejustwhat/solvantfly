@@ -36,6 +36,9 @@ final class Ledger
             $before=$this->capture($r);
             $this->check($before['revision']===$r->header('If-Match'),'Records changed',409);
             if ($r->is('api/v1/arrangements')) $r->attributes->set('ledgerBefore',$before);
+            if ($r->isMethod('POST') && $r->is('api/v1/transactions') && $r->input('transactions.0.type') === 'reconciliation') {
+                $this->resolveReconciliation($r);
+            }
             $res=$next($r);
             $this->check($res->isSuccessful(),'Save refused');
             if ($r->is('api/v1/accounts') && $r->boolean('reconcile_opening')) {
@@ -65,6 +68,30 @@ final class Ledger
             DB::table('ledger_receipts')->insert($scope+['fingerprint'=>$hash,'revision'=>$rev]);
             return response()->json(['revision'=>$rev]);
         });
+    }
+
+    // A single asset ID determines direction. Resolve the other side under
+    // the same group lock and receipt transaction as the native controller.
+    private function resolveReconciliation(Request $r): void
+    {
+        $this->check($r->isJson() && !$r->query->has('transactions'));
+        $r->validate([
+            'transactions'=>'required|array|size:1',
+            'transactions.0'=>'required|array:type,amount,date,currency_code,description,source_id,destination_id',
+            'transactions.0.source_id'=>'sometimes|integer|min:1',
+            'transactions.0.destination_id'=>'sometimes|integer|min:1',
+        ]);
+        $tx=$r->json('transactions.0');
+        $this->check(isset($tx['source_id']) !== isset($tx['destination_id']));
+        $group=$r->user()->userGroup;
+        $asset=$group->accounts()->find($tx['source_id'] ?? $tx['destination_id']);
+        $this->check($asset && $asset->accountType->type==='Asset account');
+        $repo=app(\FireflyIII\Repositories\Account\AccountRepositoryInterface::class);
+        $repo->setUser($r->user());
+        $other=$repo->getReconciliation($asset);
+        $this->check($other->accountType->type==='Reconciliation account' && $group->accounts()->whereKey($other->id)->exists());
+        $tx[isset($tx['source_id']) ? 'destination_id' : 'source_id']=(string)$other->id;
+        $r->merge(['transactions'=>[$tx]]);
     }
 
     private function source(Request $r): int
