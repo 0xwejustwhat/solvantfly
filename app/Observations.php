@@ -26,17 +26,28 @@ final class Observations
     public static function snapshot($g): array
     {
         $observations = [];
+        $terms = null;
         $active = array_fill_keys($g->transactionJournals()->pluck('transaction_journals.id')->all(), true);
         foreach (self::rows($g)->orderBy('id')->get() as $row) {
             unset($row->household);
+            $explicit = $row->identity !== null;
+            if (!$explicit) unset($row->identity);
             foreach (['splits','links'] as $field) $row->$field = json_decode($row->$field, true, flags: JSON_THROW_ON_ERROR);
-            // Keep the source evidence, but a reversed journal is not a current settlement.
-            if ($row->journal && !isset($active[$row->journal])) {
+            // Preserve admitted evidence; don't carry a binding onto an edited payment.
+            $invalid = $row->journal && !isset($active[$row->journal]);
+            if ($explicit && !$invalid) {
+                $journal = $g->transactionJournals()->find($row->journal);
+                $invalid = !$journal || self::paymentEvidence($journal,(array)$row) !== $row->payment_evidence
+                    || self::settled($terms ??= Terms::snapshot($g),$row->journal);
+            }
+            unset($row->payment_evidence);
+            if ($invalid) {
                 $row->journal = null;
                 $row->created_journal = false;
                 $row->links = [];
                 $row->status = 'ambiguous';
-                $row->question = 'The recorded transaction was reversed. Is the bank entry still correct?';
+                $row->question = $explicit ? 'The recorded payment changed. Review the transaction.'
+                    : 'The recorded transaction was reversed. Is the bank entry still correct?';
             }
             // A reduced deposit is not evidence that the full expected
             // amount will also arrive. Surface candidates, not settlements.
@@ -58,6 +69,7 @@ final class Observations
     {
         self::check(DB::transactionLevel() && $r->hasHeader('Idempotency-Key') && $r->isJson());
         if ($r->has('initial_history')) {
+            self::check(!$r->hasAny(['identity','journal_id']));
             // Only an empty ledger has no prior native payments to match.
             $g=$r->user()->userGroup;
             self::check(!$g->transactionJournals()->exists() && !self::rows($g)->exists());
@@ -105,6 +117,18 @@ final class Observations
         }
         $ref = $d['reference'];
         $old = self::rows($g)->where('reference',$ref)->first();
+        // Explicit identities are single admissions. Exact retries have
+        // already returned from Ledger before any current-state checks.
+        self::check($old?->identity === null);
+        if ($r->hasAny(['identity','journal_id'])) {
+            $d['identity'] = $r->input('identity');
+            self::check(!$initial && !$old && $d['status'] === 'posted' && $d['cents'] < 0
+                && !$r->hasAny(['splits','pending_reference']) && !$r->query->count()
+                && !array_diff(array_keys($r->all()), ['reference','account','date','name','cents','status','identity','journal_id']));
+            $id = $r->input('journal_id');
+            self::check(($d['identity'] === 'new' && !$r->has('journal_id'))
+                || ($d['identity'] === 'existing' && is_int($id) && $id > 0));
+        }
         $ok = response()->json(['ok'=>true]);
         $successor = self::rows($g)->where('pending_reference',$ref)->first();
         if ($successor) {
@@ -155,12 +179,21 @@ final class Observations
             }
         }
         if ($d['status'] === 'posted') {
-            if (!$initial) $journal ??= self::findJournal($g,$d);
+            if (($d['identity'] ?? null) === 'existing') {
+                $journal = $g->transactionJournals()->find($id);
+                self::check($journal && !self::rows($g)->where('journal',$id)->exists());
+            } elseif (!$initial && !isset($d['identity'])) {
+                $journal ??= self::findJournal($g,$d);
+            }
             if (!$journal && $d['status'] === 'posted') {
                 $journal = self::post($r,$repo,$d);
                 $d['created_journal'] = true;
             }
             if ($journal) {
+                if (isset($d['identity'])) {
+                    $d['payment_evidence'] = self::paymentEvidence($journal,$d);
+                    self::check($d['payment_evidence'] !== null && !self::settled(Terms::snapshot($g),$journal->id));
+                }
                 $d['journal'] = $journal->id;
                 if ($splits) self::allocate($r,$journal,$d,$splits);
             } else self::check(!$splits,'Clarify the recorded payment before splitting it');
@@ -186,6 +219,18 @@ final class Observations
             && self::label($journal->description) === self::label($d['name'])
             && $journal->transactions->contains(fn($t) => $t->account_id === $d['account']
                 && bccomp($t->amount,bcdiv((string)$d['cents'],'100',2),12) === 0);
+    }
+
+    private static function paymentEvidence($journal, array $d): ?string
+    {
+        if ($journal->transactionType->type !== 'Withdrawal' || $journal->bill_id || $journal->budgets->isNotEmpty()
+            || $journal->date->toDateString() !== $d['date'] || $journal->transactionCurrency->code !== 'USD'
+            || $journal->transactions->count() !== 2) return null;
+        $legs = $journal->transactions->sortBy('amount')->values();
+        if ($legs[0]->account_id !== $d['account'] || $legs[1]->account_id === $d['account']
+            || bccomp($legs[0]->amount,bcdiv((string)$d['cents'],'100',2),12) !== 0
+            || bccomp(bcadd($legs[0]->amount,$legs[1]->amount,12),'0',12) !== 0) return null;
+        return hash('sha256',json_encode([$journal->id,$journal->description,$legs[1]->account_id],JSON_THROW_ON_ERROR));
     }
 
     private static function findJournal($g, array &$d)
