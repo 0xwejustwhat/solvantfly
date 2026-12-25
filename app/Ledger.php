@@ -326,15 +326,56 @@ final class Ledger
 
     public function read(Request $r)
     {
-        return DB::transaction(function () use ($r) {
+        $at=null;
+        if ($r->query('view')==='expected') {
+            $at=$r->query('at');
+            $format='Y-m-d\TH:i\Z';
+            $this->check(is_string($at) && strlen($at)===17 && !str_contains($at,"\0")
+                && (\DateTimeImmutable::createFromFormat('!'.$format,$at,new \DateTimeZone('UTC')) ?: null)?->format($format)===$at,
+                'Expected a UTC minute (YYYY-MM-DDTHH:MMZ)');
+        }
+        $snapshot=DB::transaction(function () use ($r) {
             DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             if ($r->filled('revision')) {
                 $body=DB::table('ledger_pins')->where(['household'=>$r->user()->user_group_id,'revision'=>$r->query('revision')])->value('body');
                 $this->check($body,'Unknown revision',404);
-                return response()->json(json_decode($body));
+                return json_decode($body);
             }
-            return response()->json($this->capture($r));
+            return $this->capture($r);
         });
+        if ($at===null) return response()->json($snapshot);
+
+        return response()->json([
+            'established'=>$snapshot,
+            'expected'=>$this->expectedView((object)$snapshot,$at),
+        ]);
+    }
+
+    private function expectedView(\stdClass $snapshot, string $at): ?\stdClass
+    {
+        $settings=config('services.ledger_view');
+        $url=$settings['url']??null;
+        $token=$settings['token']??null;
+        if (!is_string($token) || trim($token)==='' || !is_string($url)) return null;
+        if ($url!=='http://projection:8080/view' && (!str_starts_with($url,'https://')
+            || !filter_var($url,FILTER_VALIDATE_URL) || parse_url($url,PHP_URL_USER)!==null)) return null;
+
+        try {
+            $response=(new \GuzzleHttp\Client())->post($url,[
+                'headers'=>['Authorization'=>'Bearer '.$token,'Accept'=>'application/json'],
+                'json'=>['snapshot'=>$snapshot,'at'=>$at],
+                'allow_redirects'=>false, 'http_errors'=>false,
+                'connect_timeout'=>2, 'timeout'=>5,
+            ]);
+            if ($response->getStatusCode()!==200) return null;
+            $view=json_decode((string)$response->getBody());
+            if (($view->revision??null)!==$snapshot->revision || ($view->household??null)!==$snapshot->household
+                || ($view->at??null)!==$at) return null;
+            return $view;
+        } catch (\Throwable) {
+            // Transport errors may contain sensitive request or response data.
+            return null;
+        }
     }
 
     private function capture(Request $r): array

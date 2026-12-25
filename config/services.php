@@ -37,6 +37,11 @@ return [
     |
     */
 
+    'ledger_view' => [
+        'url' => env('LEDGER_VIEW_URL'),
+        'token' => env('LEDGER_VIEW_TOKEN'),
+    ],
+
     'mailgun'   => [
         'domain'   => env('MAILGUN_DOMAIN'),
         'endpoint' => env('MAILGUN_ENDPOINT', 'api.mailgun.net'),
