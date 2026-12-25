@@ -147,6 +147,14 @@ Many more features are listed in the [documentation](https://docs.firefly-iii.or
 
 <!-- END OF SPONSOR TEXT -->
 
+### Optional expected ledger view
+
+`GET /api/v1/ledger?view=expected&at=2026-01-01T10:00Z` accepts a UTC minute and an optional `revision`.
+It returns the usual snapshot under `established` and a provider object under `expected` (or `null` if disabled or unavailable). Ordinary reads never contact the provider.
+
+Set `LEDGER_VIEW_URL` only for a trusted HTTPS endpoint and `LEDGER_VIEW_TOKEN` for bearer authentication.
+The endpoint receives a JSON POST with the full household `snapshot` and `at`. Its HTTP 200 JSON object must echo `revision`, `household` and `at` exactly. Redirects are disabled. The only HTTP exception is `http://projection:8080/view` for isolated synthetic testing.
+
 ## The Firefly III eco-system
 
 Several users have built pretty awesome stuff around the Firefly III API. [Check out these tools in the documentation](https://docs.firefly-iii.org/references/firefly-iii/third-parties/apps/).
