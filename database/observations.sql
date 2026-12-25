@@ -6,7 +6,7 @@ create table ledger_observations (
     name varchar(255) not null,
     date date not null,
     cents bigint not null check (cents <> 0),
-    status text not null check (status in ('pending','posted','removed','ambiguous')),
+    status text not null check (status in ('initiated','pending','posted','removed','ambiguous')),
     pending_reference varchar(255),
     journal bigint references transaction_journals(id),
     created_journal boolean not null default false,

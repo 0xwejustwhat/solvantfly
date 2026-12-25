@@ -82,7 +82,7 @@ final class Observations
             'reference'=>'required|string|max:255', 'name'=>'required|string|max:255',
             'account'=>'required|integer|min:1', 'date'=>$date,
             'cents'=>'required|integer|between:-99999999999,99999999999|not_in:0',
-            'status'=>'required|in:pending,posted,removed',
+            'status'=>'required|in:initiated,pending,posted,removed',
             'pending_reference'=>'nullable|string|max:255|different:reference',
             'splits'=>'sometimes|array|list|max:100', 'splits.*'=>'array:bill,date,cents',
             'splits.*.bill'=>'required|integer|min:1', 'splits.*.date'=>$date,
@@ -95,7 +95,7 @@ final class Observations
         self::check(is_int($d['cents']));
         $splits = $d['splits'] ?? [];
         if ($splits) {
-            self::check($d['status'] === 'posted' && array_sum(array_column($splits,'cents')) === -$d['cents']);
+            self::check(array_sum(array_column($splits,'cents')) === -$d['cents']);
             $seen = [];
             foreach ($splits as $part) {
                 $key = $part['bill'].':'.$part['date'];
@@ -107,19 +107,60 @@ final class Observations
         $old = self::rows($g)->where('reference',$ref)->first();
         $ok = response()->json(['ok'=>true]);
         $successor = self::rows($g)->where('pending_reference',$ref)->first();
+        $status = $d['status'];
+        $pending = $d['pending_reference'] ?? $old?->pending_reference;
+        $auth = $pending === null ? null : self::rows($g)->where('reference',$pending)->first();
+        $evidence = $status === 'initiated' || ($status === 'pending' && ($splits || $pending !== null));
+        if ($evidence) {
+            self::check(!$successor && $d['cents'] < 0 && (!$old || $old->status === $status));
+            self::check(!$old || $old->pending_reference === $pending);
+            if ($pending !== null) {
+                self::check($status === 'pending' && $auth && ($auth->status === 'initiated'
+                    || ($old && $auth->status === 'removed')));
+                $splits = $d['splits'] ?? json_decode($auth->splits,true,flags:JSON_THROW_ON_ERROR);
+            }
+            self::check($splits);
+            foreach ($splits as $part) {
+                self::check(is_int($part['bill']));
+                $bill = $g->bills()->find($part['bill']);
+                self::check($bill?->active && $bill->transactionCurrency->code === 'USD'
+                    && DB::table('bill_sources')->where('bill_id',$bill->id)->where('account_id',$account->id)->exists()
+                    && self::occurs($bill->date->toDateString(),$bill->end_date?->toDateString(),
+                        $bill->repeat_freq,(int)$bill->skip,$part['date']));
+            }
+        }
         if ($successor) {
             self::check($d['status'] !== 'posted', 'Authorization already replaced');
             return $ok;
         }
-        if ($old && $old->status !== 'pending' && $d['status'] === 'pending') return $ok;
-        $pending = $d['pending_reference'] ?? $old?->pending_reference;
+        // Split-bearing authorizations advance only by a new reference. Retain
+        // their evidence on cancellation, including after a posted reversal.
+        $linkedPayment = $auth && $auth->splits !== '[]';
+        if ($old && $old->splits !== '[]' && ($old->status !== 'posted' || $linkedPayment)) {
+            self::check($status === $old->status || $status === 'removed');
+            self::check($old->pending_reference === $pending);
+            if ($status === 'removed' && !isset($d['splits'])) $splits = json_decode($old->splits,true,flags:JSON_THROW_ON_ERROR);
+            self::samePayment($old,$d,$splits);
+        }
+        if ($status === 'removed' && $splits) self::check($old && $old->splits !== '[]' && ($old->status !== 'posted' || $linkedPayment));
+        if ($old && $old->status !== 'pending' && $status === 'pending') return $ok;
         if ($pending !== null) {
-            self::check($d['status'] !== 'pending' && (!$old?->pending_reference || $old->pending_reference === $pending));
+            self::check($old?->pending_reference === null || $old->pending_reference === $pending);
             self::check(!self::rows($g)->where('pending_reference',$pending)->where('reference','<>',$ref)->exists());
-            $auth = self::rows($g)->where('reference',$pending)->first();
             if ($auth) {
-                self::check(in_array($auth->status,['pending','removed'],true) && $auth->account === $account->id);
-                if ($auth->status === 'pending') self::rows($g)->where('id',$auth->id)->update(['status'=>'removed']);
+                self::check($auth->account === $account->id);
+                if ($linkedPayment) {
+                    if ($auth->status === 'removed') {
+                        self::check($old && $old->pending_reference === $pending);
+                    } else {
+                        self::check(!$old && (($auth->status === 'initiated' && $status === 'pending')
+                            || ($auth->status === 'pending' && $status === 'posted')));
+                    }
+                    self::samePayment($auth,$d,$splits);
+                } else {
+                    self::check(in_array($auth->status,['pending','removed'],true));
+                }
+                if ($auth->status !== 'removed') self::rows($g)->where('id',$auth->id)->update(['status'=>'removed']);
             }
         }
         $d['pending_reference'] = $pending;
@@ -180,6 +221,14 @@ final class Observations
         }
         self::rows($g)->updateOrInsert(['household'=>$g->id,'reference'=>$ref],$d);
         return $ok;
+    }
+
+    private static function samePayment($row, array $d, array $splits): void
+    {
+        foreach ($splits as $part) self::check(is_int($part['bill']));
+        self::check($row->account === $d['account'] && $row->cents === $d['cents']
+            && json_decode($row->splits,true,flags:JSON_THROW_ON_ERROR) == $splits,
+            'Payment account, amount and splits must agree');
     }
 
     private static function ask(array &$d, string $question): void
