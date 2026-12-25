@@ -139,6 +139,8 @@ final class Observations
         if ($old && $old->status === 'removed') {
             $prior = json_decode($old->prior_stage ?? 'null',true,flags:JSON_THROW_ON_ERROR);
             self::check($status === 'removed' && $old->date === $d['date'] && $old->account === $d['account']
+                && $old->pending_reference === $pending && $old->name === $d['name']
+                && (!isset($d['splits']) || json_decode($old->splits,true,flags:JSON_THROW_ON_ERROR) === $splits)
                 && $old->cents === $d['cents'] && ($prior['end'] ?? 'release') === $reason);
             return $ok;
         }
@@ -146,7 +148,13 @@ final class Observations
             self::check($old && $old->account === $d['account'] && $old->cents === $d['cents']
                 && $old->date <= $d['date'] && $old->pending_reference === $pending);
             self::check($reason !== 'correction' || ($old->status === 'pending' && !$pending && $old->splits === '[]'));
-            $d['prior_stage'] = json_encode(['status'=>$old->status,'date'=>$old->date,'end'=>$reason], JSON_THROW_ON_ERROR);
+            $prior = ['status'=>$old->status,'date'=>$old->date,'end'=>$reason];
+            if ($old->journal) {
+                // Historical provenance only; this is not a live journal link.
+                $prior['journal'] = $old->journal;
+                $prior['created_journal'] = (bool)$old->created_journal;
+            }
+            $d['prior_stage'] = json_encode($prior, JSON_THROW_ON_ERROR);
         }
         if ($auth) self::check($auth->date <= $d['date'] && $auth->cents === $d['cents']);
         if ($old && in_array($old->status,['initiated','pending'],true)) {
@@ -168,10 +176,14 @@ final class Observations
             self::check(!self::rows($g)->where('pending_reference',$pending)->where('reference','<>',$ref)->exists());
             if ($auth) {
                 self::check($auth->account === $account->id);
+                if ($auth->status === 'removed') {
+                    // Only the existing successor can refer back to a replaced stage.
+                    $stage = json_decode($auth->prior_stage ?? 'null',true,flags:JSON_THROW_ON_ERROR);
+                    self::check($old && $old->pending_reference === $pending
+                        && (!$stage || $stage['end'] === 'replacement'), 'Reservation already ended');
+                }
                 if ($linkedPayment) {
-                    if ($auth->status === 'removed') {
-                        self::check($old && $old->pending_reference === $pending);
-                    } else {
+                    if ($auth->status !== 'removed') {
                         self::check(!$old && (($auth->status === 'initiated' && $status === 'pending')
                             || ($auth->status === 'pending' && $status === 'posted')));
                     }
