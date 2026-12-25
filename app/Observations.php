@@ -29,6 +29,8 @@ final class Observations
         $active = array_fill_keys($g->transactionJournals()->pluck('transaction_journals.id')->all(), true);
         foreach (self::rows($g)->orderBy('id')->get() as $row) {
             unset($row->household);
+            if (isset($row->prior_stage)) $row->prior_stage = json_decode($row->prior_stage,true,flags:JSON_THROW_ON_ERROR);
+            else unset($row->prior_stage);
             foreach (['splits','links'] as $field) $row->$field = json_decode($row->$field, true, flags: JSON_THROW_ON_ERROR);
             // Keep the source evidence, but a reversed journal is not a current settlement.
             if ($row->journal && !isset($active[$row->journal])) {
@@ -83,6 +85,7 @@ final class Observations
             'account'=>'required|integer|min:1', 'date'=>$date,
             'cents'=>'required|integer|between:-99999999999,99999999999|not_in:0',
             'status'=>'required|in:initiated,pending,posted,removed',
+            'removal'=>'sometimes|in:release,correction',
             'pending_reference'=>'nullable|string|max:255|different:reference',
             'splits'=>'sometimes|array|list|max:100', 'splits.*'=>'array:bill,date,cents',
             'splits.*.bill'=>'required|integer|min:1', 'splits.*.date'=>$date,
@@ -129,9 +132,25 @@ final class Observations
                         $bill->repeat_freq,(int)$bill->skip,$part['date']));
             }
         }
-        if ($successor) {
-            self::check($d['status'] !== 'posted', 'Authorization already replaced');
+        self::check(!$successor, 'Reference already superseded; predecessor not saved');
+        self::check(!isset($d['removal']) || $status === 'removed');
+        $reason = $d['removal'] ?? 'release';
+        unset($d['removal']);
+        if ($old && $old->status === 'removed') {
+            $prior = json_decode($old->prior_stage ?? 'null',true,flags:JSON_THROW_ON_ERROR);
+            self::check($status === 'removed' && $old->date === $d['date'] && $old->account === $d['account']
+                && $old->cents === $d['cents'] && ($prior['end'] ?? 'release') === $reason);
             return $ok;
+        }
+        if ($status === 'removed') {
+            self::check($old && $old->account === $d['account'] && $old->cents === $d['cents']
+                && $old->date <= $d['date'] && $old->pending_reference === $pending);
+            self::check($reason !== 'correction' || ($old->status === 'pending' && !$pending && $old->splits === '[]'));
+            $d['prior_stage'] = json_encode(['status'=>$old->status,'date'=>$old->date,'end'=>$reason], JSON_THROW_ON_ERROR);
+        }
+        if ($auth) self::check($auth->date <= $d['date'] && $auth->cents === $d['cents']);
+        if ($old && in_array($old->status,['initiated','pending'],true)) {
+            self::check($status === $old->status || $status === 'removed', 'Use a new reference for the successor');
         }
         // Split-bearing authorizations advance only by a new reference. Retain
         // their evidence on cancellation, including after a posted reversal.
@@ -143,7 +162,7 @@ final class Observations
             self::samePayment($old,$d,$splits);
         }
         if ($status === 'removed' && $splits) self::check($old && $old->splits !== '[]' && ($old->status !== 'posted' || $linkedPayment));
-        if ($old && $old->status !== 'pending' && $status === 'pending') return $ok;
+        self::check(!$old || $status !== 'pending' || $old->status === 'pending');
         if ($pending !== null) {
             self::check($old?->pending_reference === null || $old->pending_reference === $pending);
             self::check(!self::rows($g)->where('pending_reference',$pending)->where('reference','<>',$ref)->exists());
@@ -160,7 +179,8 @@ final class Observations
                 } else {
                     self::check(in_array($auth->status,['pending','removed'],true));
                 }
-                if ($auth->status !== 'removed') self::rows($g)->where('id',$auth->id)->update(['status'=>'removed']);
+                if ($auth->status !== 'removed') self::rows($g)->where('id',$auth->id)->update(['status'=>'removed',
+                    'prior_stage'=>json_encode(['status'=>$auth->status,'date'=>$auth->date,'end'=>'replacement'], JSON_THROW_ON_ERROR)]);
             }
         }
         $d['pending_reference'] = $pending;

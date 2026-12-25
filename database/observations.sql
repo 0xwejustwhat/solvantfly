@@ -13,6 +13,7 @@ create table ledger_observations (
     splits json not null default '[]',
     links json not null default '[]',
     question text,
+    prior_stage json,
     unique (household, reference),
     unique (household, pending_reference),
     unique (household, journal, account)
