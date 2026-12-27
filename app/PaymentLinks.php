@@ -14,6 +14,7 @@ final class PaymentLinks
     public static function validate(array $body, array $ledger): array
     {
         $fields = ['applications','returns','holds'];
+        if (array_key_exists('authority',$body)) $fields[]='authority';
         self::check(count($body)===count($fields));
         foreach ($fields as $key) self::check(is_array($body[$key] ?? null) && array_is_list($body[$key]));
         $journals = array_column($ledger['journals'],null,'id');
@@ -80,6 +81,29 @@ final class PaymentLinks
                 self::check($o['status']==='removed' && count($next)===1 && $next[0]['status']==='posted'
                     && $next[0]['journal'] && $next[0]['date'] >= $o['date'] && $next[0]['account']===$o['account'] && $next[0]['cents']<0);
             }
+        }
+        // A reported mandate is evidence, not an API grant. One explicit
+        // instruction window per route. Never infer control from asset role.
+        $bills = array_column($ledger['bills'],null,'id');
+        $routes = [];
+        foreach ($body['authority'] ?? [] as $m) {
+            $keys = ['route','account','bill','occurrence','permission','start','end','minimum','maximum','minutes'];
+            self::check(is_array($m) && count($m)===count($keys) && !array_diff($keys,array_keys($m)));
+            self::check(is_string($m['route']) && preg_match('/^[A-Za-z][A-Za-z0-9_-]{0,47}$/D',$m['route'])
+                && !isset($routes[$m['route']]));
+            $routes[$m['route']] = true;
+            self::check(is_int($m['account']) && in_array($m['account'],$assets,true)
+                && is_int($m['bill']) && isset($bills[$m['bill']]));
+            $bill = $bills[$m['bill']];
+            self::check($bill['active'] && $bill['currency']==='USD' && $bill['date']===$m['occurrence']);
+            self::check(in_array($m['permission'],['allow','deny','unknown'],true));
+            foreach (['minimum','maximum','minutes'] as $k) self::check(is_int($m[$k]) && $m[$k]>0);
+            self::check($m['minimum'] <= $m['maximum'] && $m['maximum']<=99999999999 && $m['minutes']<=525600);
+            foreach (['start','end'] as $k) {
+                self::check(is_string($m[$k]) && preg_match('/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}$/D',$m[$k])
+                    && (\DateTimeImmutable::createFromFormat('!Y-m-d\TH:i',$m[$k]) ?: null)?->format('Y-m-d\TH:i')===$m[$k]);
+            }
+            self::check($m['start']<$m['end']);
         }
         return $body;
     }

@@ -329,6 +329,7 @@ final class Ledger
         $before = $r->attributes->get('ledgerBefore');
         $this->check($before && $r->isJson() && DB::transactionLevel() > 0);
         $links = PaymentLinks::validate($r->json()->all(), $before);
+        if (isset($links['authority'])) $links['actor'] = (string)$r->user()->id;
         unset($before['revision'], $before['payment_links']);
         $links['basis'] = hash('sha256', json_encode($before, JSON_THROW_ON_ERROR));
         $links['known'] = now('UTC')->format('Y-m-d\TH:i:s.u\Z');
@@ -352,7 +353,7 @@ final class Ledger
                     ->whereRaw("body->'payment_links'->>'known' IS NOT NULL")
                     ->orderByRaw("body->'payment_links'->>'known' DESC")
                     ->selectRaw("revision, body->'payment_links'->>'known' AS known")->get();
-                return response()->json(['current'=>$current['revision'], 'pins'=>$pins]);
+                return response()->json(['current'=>$current['revision'], 'pins'=>$pins,'actor'=>(string)$r->user()->id]);
             }
             return response()->json($this->capture($r));
         });
