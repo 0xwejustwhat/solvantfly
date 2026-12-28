@@ -20,9 +20,9 @@ final class Ledger
     public function handle(Request $r, $next)
     {
         $key=$r->header('Idempotency-Key');
-        if (!$key && !$r->is('api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
+        if (!$key && !$r->is('api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
         $this->check(\Illuminate\Support\Str::isUuid($key));
-        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
         return DB::transaction(function () use ($r,$next,$key) {
             $h=$r->user()->user_group_id;
             DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
@@ -35,7 +35,7 @@ final class Ledger
             }
             $before=$this->capture($r);
             $this->check($before['revision']===$r->header('If-Match'),'Records changed',409);
-            if ($r->is('api/v1/arrangements')) $r->attributes->set('ledgerBefore',$before);
+            if ($r->is('api/v1/arrangements','api/v1/payment-links')) $r->attributes->set('ledgerBefore',$before);
             $res=$next($r);
             $this->check($res->isSuccessful(),'Save refused');
             if ($r->is('api/v1/accounts') && $r->boolean('reconcile_opening')) {
@@ -324,6 +324,20 @@ final class Ledger
         }
     }
 
+    public function payments(Request $r)
+    {
+        $before = $r->attributes->get('ledgerBefore');
+        $this->check($before && $r->isJson() && DB::transactionLevel() > 0);
+        $links = PaymentLinks::validate($r->json()->all(), $before);
+        if (isset($links['authority'])) $links['actor'] = (string)$r->user()->id;
+        unset($before['revision'], $before['payment_links']);
+        $links['basis'] = hash('sha256', json_encode($before, JSON_THROW_ON_ERROR));
+        $links['known'] = now('UTC')->format('Y-m-d\TH:i:s.u\Z');
+        DB::table('ledger_payment_links')->updateOrInsert(['household'=>$r->user()->user_group_id],
+            ['body'=>json_encode($links, JSON_THROW_ON_ERROR)]);
+        return response()->json(['ok'=>true]);
+    }
+
     public function read(Request $r)
     {
         return DB::transaction(function () use ($r) {
@@ -333,11 +347,19 @@ final class Ledger
                 $this->check($body,'Unknown revision',404);
                 return response()->json(json_decode($body));
             }
+            if ($r->boolean('inspect')) {
+                $current = $this->capture($r, false);
+                $pins = DB::table('ledger_pins')->where('household', $r->user()->user_group_id)
+                    ->whereRaw("body->'payment_links'->>'known' IS NOT NULL")
+                    ->orderByRaw("body->'payment_links'->>'known' DESC")
+                    ->selectRaw("revision, body->'payment_links'->>'known' AS known")->get();
+                return response()->json(['current'=>$current['revision'], 'pins'=>$pins,'actor'=>(string)$r->user()->id]);
+            }
             return response()->json($this->capture($r));
         });
     }
 
-    private function capture(Request $r): array
+    private function capture(Request $r, bool $store=true): array
     {
         $g=$r->user()->userGroup;
         $accounts=$journals=$limits=$bills=[];
@@ -419,9 +441,17 @@ final class Ledger
             }
         }
         $data+=$this->settlements($data);
+        if (\Illuminate\Support\Facades\Schema::hasTable('ledger_payment_links')) {
+            $raw = DB::table('ledger_payment_links')->where('household',$household)->value('body');
+            if ($raw !== null) {
+                $links = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
+                $data['payment_links'] = $links['basis'] === hash('sha256',json_encode($data,JSON_THROW_ON_ERROR))
+                    ? $links : ['stale'=>true];
+            }
+        }
         $revision=hash('sha256',json_encode($data,JSON_THROW_ON_ERROR));
         $data['revision']=$revision;
-        DB::table('ledger_pins')->insertOrIgnore(compact('household','revision')+['body'=>json_encode($data)]);
+        if ($store) DB::table('ledger_pins')->insertOrIgnore(compact('household','revision')+['body'=>json_encode($data)]);
         return $data;
     }
 

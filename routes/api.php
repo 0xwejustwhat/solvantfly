@@ -28,6 +28,7 @@ use Illuminate\Support\Facades\Route;
 
 Route::post('v1/positions', [\FireflyIII\Ledger::class, 'position']);
 Route::post('v1/arrangements', [\FireflyIII\Ledger::class, 'arrangements']);
+Route::post('v1/payment-links', [\FireflyIII\Ledger::class, 'payments']);
 Route::post('v1/terms', [\FireflyIII\Terms::class, 'write']);
 Route::post('v1/observations', [\FireflyIII\Observations::class, 'write']);
 Route::post('v1/history', [\FireflyIII\History::class, 'write']);
