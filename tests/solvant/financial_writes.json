@@ -1,0 +1,573 @@
+{
+  "changes": [
+    {
+      "key": "merchant",
+      "kind": "party",
+      "reference": "Synthetic documented merchant",
+      "replaces": 0,
+      "facts": {
+        "name": "Synthetic utility and lender",
+        "aliases": [
+          "Synthetic merchant"
+        ]
+      }
+    },
+    {
+      "key": "bill-7",
+      "kind": "payable",
+      "reference": "Synthetic documented bill-7",
+      "replaces": 0,
+      "facts": {
+        "bill": 7,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 6000,
+        "outstanding_cents": 6000,
+        "binding": "actual",
+        "status": "open",
+        "fulfillment": "complete",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed"
+      }
+    },
+    {
+      "key": "right-7",
+      "kind": "payment_right",
+      "reference": "Synthetic documented right-7",
+      "replaces": 0,
+      "facts": {
+        "bill": 7,
+        "from": "2026-12-31T12:00:00Z",
+        "until": "2027-01-05T12:00:00Z",
+        "floor_cents": 0,
+        "partial": "forbidden"
+      }
+    },
+    {
+      "key": "bill-8",
+      "kind": "payable",
+      "reference": "Synthetic documented bill-8",
+      "replaces": 0,
+      "facts": {
+        "bill": 8,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 7000,
+        "outstanding_cents": 7000,
+        "binding": "actual",
+        "status": "open",
+        "fulfillment": "complete",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed"
+      }
+    },
+    {
+      "key": "right-8",
+      "kind": "payment_right",
+      "reference": "Synthetic documented right-8",
+      "replaces": 0,
+      "facts": {
+        "bill": 8,
+        "from": "2026-12-31T12:00:00Z",
+        "until": "2027-01-05T12:00:00Z",
+        "floor_cents": 0,
+        "partial": "forbidden"
+      }
+    },
+    {
+      "key": "bill-9",
+      "kind": "payable",
+      "reference": "Synthetic documented bill-9",
+      "replaces": 0,
+      "facts": {
+        "bill": 9,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 30,
+        "outstanding_cents": 30,
+        "binding": "actual",
+        "status": "unresolved",
+        "fulfillment": "complete",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed",
+        "attempt": "uncertain"
+      }
+    },
+    {
+      "key": "bill-10",
+      "kind": "payable",
+      "reference": "Synthetic documented bill-10",
+      "replaces": 0,
+      "facts": {
+        "bill": 10,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 1000,
+        "outstanding_cents": 1000,
+        "binding": "actual",
+        "status": "open",
+        "fulfillment": "policy",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed"
+      }
+    },
+    {
+      "key": "bank-basis",
+      "kind": "debit_basis",
+      "reference": "Synthetic documented bank-basis",
+      "replaces": 0,
+      "facts": {
+        "observation": "uncertain",
+        "inclusion": "excluded",
+        "position_reference": "Synthetic posted bank"
+      }
+    },
+    {
+      "key": "loan-a",
+      "kind": "debt",
+      "reference": "Synthetic documented loan-a",
+      "replaces": 0,
+      "facts": {
+        "account": 3,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 60000,
+        "outstanding_cents": 60000,
+        "binding": "actual",
+        "status": "open",
+        "fulfillment": "policy",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed"
+      }
+    },
+    {
+      "key": "settle-loan-a",
+      "kind": "policy",
+      "reference": "Synthetic documented settle-loan-a",
+      "replaces": 0,
+      "facts": {
+        "type": "settle",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "claim": {
+            "debt": "loan-a"
+          },
+          "priority": [
+            {
+              "component": {
+                "account": 3
+              },
+              "qualifies": true,
+              "restores": true
+            }
+          ],
+          "minimumDue": 0,
+          "qualifyFrom": "2026-12-31T12:00:00Z",
+          "qualifyThrough": "2027-01-05T12:00:00Z",
+          "hold": true,
+          "splitStages": true,
+          "postingSeconds": 0,
+          "recognitionSeconds": 0,
+          "restoreSeconds": 0,
+          "events": []
+        }
+      }
+    },
+    {
+      "key": "loan-b",
+      "kind": "debt",
+      "reference": "Synthetic documented loan-b",
+      "replaces": 0,
+      "facts": {
+        "account": 4,
+        "payer": 1,
+        "creditor": "merchant",
+        "face_cents": 30000,
+        "outstanding_cents": 30000,
+        "binding": "actual",
+        "status": "open",
+        "fulfillment": "policy",
+        "due_at": "2027-01-05T12:00:00Z",
+        "boundary": "closed"
+      }
+    },
+    {
+      "key": "settle-loan-b",
+      "kind": "policy",
+      "reference": "Synthetic documented settle-loan-b",
+      "replaces": 0,
+      "facts": {
+        "type": "settle",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "claim": {
+            "debt": "loan-b"
+          },
+          "priority": [
+            {
+              "component": {
+                "account": 4
+              },
+              "qualifies": true,
+              "restores": true
+            }
+          ],
+          "minimumDue": 0,
+          "qualifyFrom": "2026-12-31T12:00:00Z",
+          "qualifyThrough": "2027-01-05T12:00:00Z",
+          "hold": true,
+          "splitStages": true,
+          "postingSeconds": 0,
+          "recognitionSeconds": 0,
+          "restoreSeconds": 0,
+          "events": []
+        }
+      }
+    },
+    {
+      "key": "loan-plan",
+      "kind": "schedule",
+      "reference": "Synthetic documented loan-plan",
+      "replaces": 0,
+      "facts": {
+        "claim": {
+          "debt": "loan-a"
+        },
+        "payments": [
+          {
+            "key": "feb",
+            "date": "2027-02-01",
+            "amount_cents": 20000,
+            "status": "remaining"
+          },
+          {
+            "key": "mar",
+            "date": "2027-03-01",
+            "amount_cents": 20000,
+            "status": "remaining"
+          },
+          {
+            "key": "apr",
+            "date": "2027-04-01",
+            "amount_cents": 20000,
+            "status": "remaining"
+          }
+        ],
+        "allocation": {
+          "on": "recognition",
+          "order": [
+            "feb",
+            "mar",
+            "apr"
+          ],
+          "early": "allowed"
+        }
+      }
+    },
+    {
+      "key": "conditional-funding",
+      "kind": "funding",
+      "reference": "Synthetic documented conditional-funding",
+      "replaces": 0,
+      "facts": {
+        "debt": "loan-a",
+        "bill": 7,
+        "occurrence": "2027-01-05",
+        "amount_cents": 3000,
+        "settlement_date": null,
+        "state": "planned",
+        "permission": "conditional",
+        "principal_included": false,
+        "prerequisites": [
+          "feb"
+        ]
+      }
+    },
+    {
+      "key": "repay-right",
+      "kind": "policy",
+      "reference": "Synthetic documented repay-right",
+      "replaces": 0,
+      "facts": {
+        "type": "grant",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "operations": [
+            {
+              "debt_payment": "loan-a"
+            }
+          ],
+          "minimum": 1,
+          "increment": 1,
+          "repeat": true,
+          "partial": true,
+          "surrender": "forbidden",
+          "uses": []
+        }
+      }
+    },
+    {
+      "key": "two-use-limit",
+      "kind": "policy",
+      "reference": "Synthetic documented two-use-limit",
+      "replaces": 0,
+      "facts": {
+        "type": "counter",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "operations": [
+            {
+              "debt_payment": "loan-a"
+            }
+          ],
+          "countOn": "submit",
+          "window": "civilDay",
+          "seconds": 0,
+          "maxGross": 2,
+          "maxUses": 2,
+          "carry": {
+            "uses": "expire",
+            "gross": "expire"
+          }
+        }
+      }
+    },
+    {
+      "key": "two-facilities",
+      "kind": "policy",
+      "reference": "Synthetic documented two-facilities",
+      "replaces": 0,
+      "facts": {
+        "type": "pool",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "limit": 100000,
+          "facilities": [
+            {
+              "principal": {
+                "account": 3
+              },
+              "localLimit": 70000,
+              "unrestored": 0,
+              "settlement": {
+                "policy": "settle-loan-a"
+              },
+              "grantedDraws": [],
+              "purchases": []
+            },
+            {
+              "principal": {
+                "account": 4
+              },
+              "localLimit": 40000,
+              "unrestored": 0,
+              "settlement": {
+                "policy": "settle-loan-b"
+              },
+              "grantedDraws": [],
+              "purchases": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "key": "repay-price",
+      "kind": "policy",
+      "reference": "Synthetic documented repay-price",
+      "replaces": 0,
+      "facts": {
+        "type": "fee",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "operation": {
+            "debt_payment": "loan-a"
+          },
+          "on": "submit",
+          "fixed": 0,
+          "bps": 0,
+          "rounding": "ceiling",
+          "chargeTo": {
+            "account": 3
+          }
+        }
+      }
+    },
+    {
+      "key": "loan-interest",
+      "kind": "policy",
+      "reference": "Synthetic documented loan-interest",
+      "replaces": 0,
+      "facts": {
+        "type": "accrual",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "principal": {
+            "account": 3
+          },
+          "chargeTo": {
+            "account": 3
+          },
+          "numerator": 0,
+          "denominator": 1,
+          "periodSeconds": 86400,
+          "rounding": "ceiling",
+          "basis": "opening",
+          "opening": 60000
+        }
+      }
+    },
+    {
+      "key": "automatic-bill",
+      "kind": "policy",
+      "reference": "Synthetic documented automatic-bill",
+      "replaces": 0,
+      "facts": {
+        "type": "instruction",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "claim": {
+            "bill": 10
+          },
+          "editor": {
+            "household": true
+          },
+          "editUntil": "2027-01-05T12:00:00Z",
+          "editDelaySeconds": 0,
+          "allowed": [
+            {
+              "account": 1
+            }
+          ],
+          "versions": [
+            {
+              "version": 1,
+              "editedAt": "2026-12-31T12:00:00Z",
+              "effective": "2026-12-31T12:00:00Z",
+              "account": {
+                "account": 1
+              }
+            }
+          ],
+          "first": "2027-01-02T12:00:00Z",
+          "retrySeconds": 86400,
+          "retries": 1,
+          "retryVersion": "current",
+          "retryAmount": "remaining",
+          "onEdit": "collect",
+          "failures": [],
+          "editAttempts": []
+        }
+      }
+    },
+    {
+      "key": "linked-outcomes",
+      "kind": "joint_domain",
+      "reference": "Synthetic documented linked-outcomes",
+      "replaces": 0,
+      "facts": {
+        "observations": [
+          "coupled-a",
+          "coupled-b"
+        ],
+        "outcomes": {
+          "waiting": [
+            "pending",
+            "pending"
+          ],
+          "stopped": [
+            "terminated",
+            "terminated"
+          ]
+        }
+      }
+    },
+    {
+      "key": "inquiry",
+      "kind": "action",
+      "reference": "Synthetic documented inquiry",
+      "replaces": 0,
+      "facts": {
+        "purpose": "inquiry",
+        "account": 1,
+        "amount_cents": 1,
+        "status": "open"
+      }
+    },
+    {
+      "key": "paid-disclosure",
+      "kind": "policy",
+      "reference": "Synthetic documented paid-disclosure",
+      "replaces": 0,
+      "facts": {
+        "type": "disclosure",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "variable": {
+            "variable": "linked-outcomes"
+          },
+          "observer": {
+            "household": true
+          },
+          "inquiry": {
+            "action": "inquiry"
+          },
+          "delaySeconds": 60,
+          "signals": [
+            {
+              "state": "waiting",
+              "signal": "wait"
+            },
+            {
+              "state": "stopped",
+              "signal": "stop"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "key": "reserve",
+      "kind": "action",
+      "reference": "Synthetic documented reserve",
+      "replaces": 0,
+      "facts": {
+        "purpose": "reserve",
+        "account": 1,
+        "amount_cents": 5,
+        "status": "open",
+        "due_at": "2027-01-05T12:00:00Z"
+      }
+    },
+    {
+      "key": "reserve-rule",
+      "kind": "policy",
+      "reference": "Synthetic documented reserve-rule",
+      "replaces": 0,
+      "facts": {
+        "type": "selfClaim",
+        "terms": {
+          "start": "2026-12-31T12:00:00Z",
+          "end": "2027-02-01T00:00:00Z",
+          "claim": {
+            "self_claim": "reserve"
+          },
+          "mode": "protected",
+          "release": "atEnd",
+          "editor": {
+            "household": true
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,183 @@
+$ python -B verify.py /root/projects/solvantnet
+architecture/examples/Snapshot-03-Example-01-full-only.json ok
+architecture/examples/Snapshot-03-Example-01.json ok
+architecture/examples/Snapshot-03-Example-02.json ok
+architecture/examples/Snapshot-03-Example-03.json ok
+architecture/examples/Snapshot-03-Example-04.json ok
+architecture/examples/Snapshot-03-Rent-unknown.json ok
+architecture/examples/atomic.json ok
+architecture/examples/bag.json schema
+architecture/examples/bank-only.json ok
+architecture/examples/cycle.json revision
+architecture/examples/dangling.json reference,reference,unit
+architecture/examples/deadline-closed.json ok
+architecture/examples/deadline-open.json ok
+architecture/examples/double.json conservation,conservation
+architecture/examples/duplicate.json identity
+architecture/examples/excluded.json ok
+architecture/examples/falseTie.json atomicity
+architecture/examples/float.json schema
+architecture/examples/included.json ok
+architecture/examples/installment-apr.json ok
+architecture/examples/installment-mar.json ok
+architecture/examples/joint.json ok
+architecture/examples/mixed.json ok
+architecture/examples/overlap.json inclusion
+architecture/examples/precedence.json order
+architecture/examples/recognized.json ok
+architecture/examples/supported.json ok
+architecture/examples/unit.json unit,unit,unit
+architecture/examples/unknown-partial.json ok
+architecture/examples/unknown.json ok
+architecture/examples/verdict-missed.json ok
+architecture/examples/verdict-unknown.json ok
+architecture/examples/zero.json ok
+controls/examples/ack.json ok
+controls/examples/approved.json ok
+controls/examples/declined.json ok
+controls/examples/fork1.json ok
+controls/examples/fork2.json ok
+controls/examples/fork3.json ok
+controls/examples/immediate.json ok
+controls/examples/independent.json ok
+controls/examples/interlock01.json ok
+controls/examples/interlock02.json ok
+controls/examples/interlock03.json ok
+controls/examples/interlock11.json ok
+controls/examples/interlock12.json ok
+controls/examples/interlock13.json ok
+controls/examples/interlock21.json ok
+controls/examples/interlock22.json ok
+controls/examples/interlock23.json ok
+controls/examples/jointDay1.json ok
+controls/examples/jointDay2.json ok
+controls/examples/later.json ok
+controls/examples/linked.json ok
+controls/examples/progressive.json ok
+controls/examples/revealDay1.json ok
+controls/examples/revealDay2.json ok
+controls/examples/salaryHidden.json ok
+controls/examples/salaryIndependent.json ok
+controls/examples/salaryLinked.json ok
+experiments/examples/exp10-A1.json ok
+experiments/examples/exp10-A2.json ok
+experiments/examples/exp10-B1.json ok
+experiments/examples/exp10-B2.json ok
+experiments/examples/exp10-C1.json ok
+experiments/examples/exp10-C2.json ok
+experiments/examples/exp10-D1.json ok
+experiments/examples/exp10-D2.json ok
+experiments/examples/exp995-allocated_quarter.json ok
+experiments/examples/exp995-allocation.json ok
+experiments/examples/exp995-credit_quarter.json ok
+experiments/examples/exp995-cycles.json ok
+experiments/examples/exp995-fork.json ok
+experiments/examples/exp995-household.json ok
+experiments/examples/exp995-integrated.json ok
+experiments/examples/exp995-line.json ok
+experiments/examples/exp995-mixed.json ok
+experiments/examples/exp995-mixed_pair.json ok
+experiments/examples/exp995-offer.json ok
+experiments/examples/exp995-offer_quarter.json ok
+experiments/examples/exp995-original.json ok
+experiments/examples/exp995-quarter.json ok
+experiments/examples/exp995-range.json ok
+experiments/examples/exp995-shared.json ok
+experiments/examples/exp995-swapped.json ok
+experiments/examples/exp995-wallets.json ok
+policy/examples/acknowledgment.json ok
+policy/examples/attemptTerms.json ok
+policy/examples/before.json ok
+policy/examples/carry.json ok
+policy/examples/concurrent.json ok
+policy/examples/expire.json ok
+policy/examples/failedAuto.json ok
+policy/examples/feesInside.json ok
+policy/examples/feesOutside.json ok
+policy/examples/full.json ok
+policy/examples/fullEarlier.json ok
+policy/examples/policyA.json ok
+policy/examples/policyB.json ok
+policy/examples/purchase-pending.json ok
+policy/examples/purchase-post.json ok
+policy/examples/purchase-recognize.json ok
+policy/examples/purchase-release.json ok
+policy/examples/purchaseOnly.json ok
+policy/examples/rejectAB.json ok
+policy/examples/rejectBA.json ok
+policy/examples/rejectFree.json ok
+policy/examples/rejectUse.json ok
+policy/examples/sharedAB.json ok
+policy/examples/sharedBA.json ok
+policy/examples/stageCap.json ok
+policy/examples/statement-ceiling.json ok
+policy/examples/statement-floor.json ok
+policy/examples/surrender.json ok
+policy/examples/through.json ok
+policy/examples/twoCards.json ok
+policy/examples/wait.json ok
+records/examples/C1.json ok
+records/examples/C10.json ok
+records/examples/C11.json ok
+records/examples/C12.json ok
+records/examples/C13.json ok
+records/examples/C2.json ok
+records/examples/C3.json ok
+records/examples/C4.json ok
+records/examples/C5.json ok
+records/examples/C6.json ok
+records/examples/C7.json ok
+records/examples/C8.json ok
+records/examples/C9.json ok
+terms/examples/edit-paid.json ok
+terms/examples/open-ended.json ok
+terms/examples/timed.json ok
+{'ok': 123, 'schema': 2, 'revision': 1, 'reference': 1, 'conservation': 1, 'identity': 1, 'atomicity': 1, 'inclusion': 1, 'order': 1, 'unit': 1}
+Six legacy fact sets equal after version reversal
+
+exit=0
+
+$ python -B records/check.py
+Accounting schema, semantics and exact projected facts passed: ['C1', 'C10', 'C11', 'C12', 'C13', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9']
+
+exit=0
+
+$ python -B experiments/check.py /root/projects/solvantnet
+26 schema, semantics, exact inverse; A-D single-cent deltas OK
+
+exit=0
+
+$ python -B records/probes.py
+.............................................
+----------------------------------------------------------------------
+Ran 45 tests in 1.285s
+
+OK
+
+exit=0
+
+$ python -B controls/probes.py --assembled
+27 valid controls; reply, linked-prefix, timing and negative probes OK
+
+exit=0
+
+$ python -B policy/probes.py
+Policy probes: {'valid': 74, 'schema': 8, 'gross limit': 22, 'uses limit': 18, 'carry cap': 1, 'rolling carry': 2, 'repeat': 5, 'submission after surrender': 3, 'surrender actor': 1, 'surrender authority': 2, 'surrender interval': 1, 'surrender time': 2, 'stage history': 3, 'use': 3, 'missing stage evidence': 2, 'event identity/date': 1, 'amount grid': 1, 'amount': 3, 'cap scope': 1, 'full settlement': 5, 'debt reconciliation': 1, 'debt date': 1, 'event identity': 2, 'settlement commitment': 2, 'overlapping grant': 1, 'outside grant': 1, 'duplicate draw': 1, 'retry amount': 1, 'inquiry debit': 1, 'draw grant': 1, 'waiver authority': 1, 'inquiry actor': 1, 'inquiry status': 1, 'attempt authority': 1, 'attempt evidence': 1, 'attempt scope': 1, 'attempt time': 3, 'rejection terms': 8, 'edit linkage': 1, 'attempt status': 1, 'missing edit attempt': 1, 'rejection membership': 5, 'rejection trigger': 1, 'purchase conservation': 1, 'purchase bound': 1, 'acknowledgment residue': 1, 'early acknowledgment': 1, 'statement minimum': 1, 'qualifying total': 3} total 204
+
+exit=0
+
+$ python -B terms_probes.py
+P2–5: rejected inverted bound, late portion, overdue residue, absent or wrong edit and negative fee floor
+
+exit=0
+
+$ python -B interactions.py
+Mixed: ordering invariant; invalid authority, disclosure, basis, reference and orphan domain detected
+
+exit=0
+
+$ python -B precision.py
+Exact instants: later advance with offset equivalence, tie and earlier advance checked
+
+exit=0
+
