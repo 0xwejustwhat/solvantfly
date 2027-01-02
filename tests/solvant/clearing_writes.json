@@ -1,0 +1,323 @@
+{
+  "changes": [
+    {
+      "key": "instant",
+      "kind": "clearing_rail",
+      "reference": "Synthetic native agreement: instant",
+      "replaces": 0,
+      "facts": {
+        "calendar_days": 0
+      }
+    },
+    {
+      "key": "slow",
+      "kind": "clearing_rail",
+      "reference": "Synthetic native agreement: slow",
+      "replaces": 0,
+      "facts": {
+        "calendar_days": 2
+      }
+    },
+    {
+      "key": "bank-access",
+      "kind": "clearing_access",
+      "reference": "Synthetic native agreement: bank-access",
+      "replaces": 0,
+      "facts": {
+        "account": 1,
+        "send": [
+          "instant",
+          "slow"
+        ],
+        "receive": [
+          "instant"
+        ],
+        "daily_count": 4,
+        "daily_cents": 10000
+      }
+    },
+    {
+      "key": "reserve-access",
+      "kind": "clearing_access",
+      "reference": "Synthetic native agreement: reserve-access",
+      "replaces": 0,
+      "facts": {
+        "account": 2,
+        "send": [
+          "instant"
+        ],
+        "receive": [
+          "slow"
+        ],
+        "daily_count": 2,
+        "daily_cents": 8000
+      }
+    },
+    {
+      "key": "merchant-invoice",
+      "kind": "clearing_invoice",
+      "reference": "Synthetic native agreement: merchant-invoice",
+      "replaces": 0,
+      "facts": {
+        "bill": 7,
+        "face_cents": 6000,
+        "late_fee_cents": 100,
+        "via": [
+          "instant",
+          "slow"
+        ]
+      }
+    },
+    {
+      "key": "standing-rent",
+      "kind": "clearing_series",
+      "reference": "Synthetic native agreement: standing-rent",
+      "replaces": 0,
+      "facts": {
+        "type": "auto",
+        "bill": 8,
+        "month_day": 1,
+        "amount_cents": 2000,
+        "late_fee_cents": 50,
+        "account": 1,
+        "rail": "instant",
+        "priority": 0
+      }
+    },
+    {
+      "key": "standing-utility",
+      "kind": "clearing_series",
+      "reference": "Synthetic native agreement: standing-utility",
+      "replaces": 0,
+      "facts": {
+        "type": "auto",
+        "bill": 9,
+        "month_day": 2,
+        "amount_cents": 1000,
+        "late_fee_cents": 30,
+        "account": 1,
+        "rail": "instant",
+        "priority": 1
+      }
+    },
+    {
+      "key": "salary",
+      "kind": "clearing_series",
+      "reference": "Synthetic native agreement: salary",
+      "replaces": 0,
+      "facts": {
+        "type": "receipt",
+        "month_day": 3,
+        "amount_cents": {
+          "low_cents": 3000,
+          "high_cents": 4000,
+          "disclose_on": "2027-01-02"
+        },
+        "account": 1
+      }
+    },
+    {
+      "key": "card",
+      "kind": "clearing_facility",
+      "reference": "Synthetic native agreement: card",
+      "replaces": 0,
+      "facts": {
+        "account": 3,
+        "ceiling_cents": 20000,
+        "repay_from": 1,
+        "draws": [
+          {
+            "key": "cash",
+            "destination": 2
+          }
+        ],
+        "recognition_days": 2,
+        "restore_days": 1,
+        "allocation": {
+          "waterfall": [
+            "fee",
+            "interest",
+            "principal"
+          ],
+          "toward_minimum": [
+            "principal",
+            "interest"
+          ],
+          "occupy": [
+            "principal",
+            "fee"
+          ],
+          "interest_due_cents": 20,
+          "fees_due_cents": 30
+        },
+        "billing": {
+          "periods": [
+            {
+              "statement": "2027-01-15",
+              "deadline": "2027-01-20"
+            }
+          ],
+          "minimum_bps": 500,
+          "interest_bps": 100,
+          "short_fee_cents": 100
+        }
+      }
+    },
+    {
+      "key": "offer",
+      "kind": "clearing_financing",
+      "reference": "Synthetic native agreement: offer",
+      "replaces": 0,
+      "facts": {
+        "invoice": "merchant-invoice",
+        "apply_from": 1,
+        "application_fee_cents": 25,
+        "reply_after_days": 1,
+        "through": "2027-01-04",
+        "debt_cents": 6300,
+        "deadline": "2027-02-01",
+        "via": "instant",
+        "possible_replies": [
+          "approved",
+          "declined"
+        ],
+        "reply_condition": "provider-domain"
+      }
+    },
+    {
+      "key": "fallback",
+      "kind": "clearing_fallback",
+      "reference": "Synthetic native agreement: fallback",
+      "replaces": 0,
+      "facts": {
+        "instruction": "standing-rent",
+        "book_manual": "afterLockBeforeCompetition",
+        "competing_debit_cents": 500
+      }
+    },
+    {
+      "key": "instruction-change",
+      "kind": "clearing_change",
+      "reference": "Synthetic native agreement: instruction-change",
+      "replaces": 0,
+      "facts": {
+        "instruction": "standing-utility",
+        "facility": "card",
+        "on": "2027-01-02",
+        "past_due_cents": 400
+      }
+    },
+    {
+      "key": "receivable",
+      "kind": "clearing_receivable",
+      "reference": "Synthetic native agreement: receivable",
+      "replaces": 0,
+      "facts": {
+        "account": 1,
+        "face_cents": 500,
+        "month_day": 4,
+        "amounts_cents": [
+          0,
+          300
+        ]
+      }
+    },
+    {
+      "key": "provider-domain",
+      "kind": "clearing_condition",
+      "reference": "Synthetic native agreement: provider-domain",
+      "replaces": 0,
+      "facts": {
+        "alternatives": [
+          {
+            "label": "funded",
+            "bindings": [
+              {
+                "financing": "offer",
+                "reply": "approved"
+              },
+              {
+                "facility": "card",
+                "draw_allowed": true
+              },
+              {
+                "invoice": "merchant-invoice",
+                "face_cents": 6000
+              }
+            ],
+            "signals": [
+              {
+                "on": "2027-01-03",
+                "value": "available"
+              }
+            ]
+          },
+          {
+            "label": "limited",
+            "bindings": [
+              {
+                "financing": "offer",
+                "reply": "declined"
+              },
+              {
+                "facility": "card",
+                "draw_allowed": false
+              },
+              {
+                "invoice": "merchant-invoice",
+                "face_cents": 6001
+              }
+            ],
+            "signals": [
+              {
+                "on": "2027-01-03",
+                "value": "unavailable"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "key": "merchant-opening",
+      "kind": "clearing_opening",
+      "reference": "Synthetic native agreement: merchant-opening",
+      "replaces": 0,
+      "facts": {
+        "invoice": "merchant-invoice",
+        "on": "2027-01-02"
+      }
+    },
+    {
+      "key": "daily-close",
+      "kind": "clearing_close",
+      "reference": "Synthetic native agreement: daily-close",
+      "replaces": 0,
+      "facts": {
+        "day": "2026-12-31",
+        "convention": "contract05-B",
+        "no_pending": true,
+        "no_holds": true,
+        "unused_allowances": true,
+        "members": [
+          "instant",
+          "slow",
+          "bank-access",
+          "reserve-access",
+          "merchant-invoice",
+          "standing-rent",
+          "standing-utility",
+          "salary",
+          "card",
+          "offer",
+          "fallback",
+          "instruction-change",
+          "receivable",
+          "provider-domain",
+          "merchant-opening"
+        ],
+        "months": 2
+      }
+    }
+  ]
+}

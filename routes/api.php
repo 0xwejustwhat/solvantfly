@@ -26,6 +26,10 @@ use FireflyIII\Api\V1\Controllers\System\CronController;
 use FireflyIII\Api\V1\Controllers\System\ReleaseNotesController;
 use Illuminate\Support\Facades\Route;
 
+Route::post('v1/financial-records', [\FireflyIII\Solvant\Finance::class, 'write']);
+Route::post('v1/status-evidence', [\FireflyIII\Solvant\Evidence::class, 'write']);
+Route::post('v1/status-context', [\FireflyIII\Solvant\History::class, 'configure']);
+Route::get('v1/status', [\FireflyIII\Solvant\History::class, 'read']);
 Route::post('v1/positions', [\FireflyIII\Ledger::class, 'position']);
 Route::post('v1/arrangements', [\FireflyIII\Ledger::class, 'arrangements']);
 Route::post('v1/payment-links', [\FireflyIII\Ledger::class, 'payments']);

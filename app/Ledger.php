@@ -20,14 +20,16 @@ final class Ledger
     public function handle(Request $r, $next)
     {
         $key=$r->header('Idempotency-Key');
-        if (!$key && !$r->is('api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
+        if (!$key && !$r->is('api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/status-context','api/v1/status-evidence','api/v1/financial-records') && !($r->is('api/v1/history') && $r->isMethod('POST'))) return $next($r);
         $this->check(\Illuminate\Support\Str::isUuid($key));
-        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
+        $this->check(($r->isMethod('POST') && $r->is('api/v1/accounts','api/v1/transactions','api/v1/bills','api/v1/expectations','api/v1/payment-links','api/v1/terms','api/v1/observations','api/v1/positions','api/v1/arrangements','api/v1/status-context','api/v1/status-evidence','api/v1/financial-records','api/v1/history')) || (($r->isMethod('PUT') || $r->isMethod('DELETE')) && $r->is('api/v1/bills/*','api/v1/transactions/*')));
         return DB::transaction(function () use ($r,$next,$key) {
             $h=$r->user()->user_group_id;
             DB::table('user_groups')->where('id',$h)->lockForUpdate()->first();
             $scope=['household'=>$h,'request_id'=>$key];
-            $hash=hash('sha256',json_encode([$r->method(),$r->getRequestUri(),$r->getContent(),$r->header('If-Match')]));
+            $fingerprint=[$r->method(),$r->getRequestUri(),$r->getContent(),$r->header('If-Match')];
+            if ($r->hasHeader('Effective-At')) $fingerprint[]=$r->header('Effective-At');
+            $hash=hash('sha256',json_encode($fingerprint));
             $receipt=DB::table('ledger_receipts')->where($scope)->first();
             if ($receipt) {
                 $this->check($receipt->fingerprint===$hash,'Different retry',409);
@@ -35,7 +37,8 @@ final class Ledger
             }
             $before=$this->capture($r);
             $this->check($before['revision']===$r->header('If-Match'),'Records changed',409);
-            if ($r->is('api/v1/arrangements','api/v1/payment-links')) $r->attributes->set('ledgerBefore',$before);
+            \FireflyIII\Solvant\History::before($r, $before);
+            if ($r->is('api/v1/arrangements','api/v1/payment-links','api/v1/status-evidence','api/v1/financial-records')) $r->attributes->set('ledgerBefore',$before);
             $res=$next($r);
             $this->check($res->isSuccessful(),'Save refused');
             if ($r->is('api/v1/accounts') && $r->boolean('reconcile_opening')) {
@@ -54,7 +57,9 @@ final class Ledger
                 $r->user()->userGroup->bills()->findOrFail($id);
                 DB::table('bill_sources')->updateOrInsert(['bill_id'=>$id],['account_id'=>$this->source($r),'free_alternative'=>$r->input('free_alternative'),'consequence'=>$r->input('consequence'),'partial'=>$r->boolean('partial')]);
             }
-            $rev=$this->capture($r)['revision'];
+            $after=$this->capture($r, true, $observations);
+            \FireflyIII\Solvant\History::record($r, $after, $observations);
+            $rev=$after['revision'];
             DB::table('ledger_receipts')->insert($scope+['fingerprint'=>$hash,'revision'=>$rev]);
             return response()->json(['revision'=>$rev]);
         });
@@ -143,7 +148,7 @@ final class Ledger
             'transaction_id'=>'id', 'item_id'=>'?string', 'binding'=>'?string',
         ],
         'AmountBounds' => [
-            'min_cents?'=>'?nonnegative', 'max_cents?'=>'?nonnegative', 'increment_cents?'=>'?positive',
+            'min_cents?'=>'?nonnegative', 'max_cents?'=>'?nonnegative', 'increment_cents?'=>'?positive', 'step_base_cents?'=>'?nonnegative',
         ],
         'DateWindow' => [
             'earliest?'=>'?date', 'latest?'=>'?date',
@@ -196,13 +201,13 @@ final class Ledger
             'settled_on?'=>'?date', 'payment_terms?'=>'?PaymentTerms', 'late_charge?'=>'?LateCharge',
             'consequence?'=>'string', 'consequence_source?'=>'string', 'id'=>'id', 'name'=>'string',
             'amount_cents'=>'?nonnegative', 'due_date'=>'date', 'recurrence'=>'once|weekly|biweekly|monthly',
-            'account_id'=>'?account', 'accepted_account_ids?'=>'?account[]', 'autopay'=>'bool', 'required'=>'bool',
+            'account_id'=>'?account', 'account_force?'=>'preferred|mandatory|unknown', 'accepted_account_ids?'=>'?account[]', 'autopay'=>'bool', 'required'=>'bool',
             'late_fee_cents'=>'?nonnegative', 'monthly_anchor_day?'=>'?day', 'native'=>'?positive',
         ],
         'Route' => [
             'id'=>'id', 'name'=>'string', 'source_account_id'=>'?account', 'destination_account_id'=>'?account',
-            'fee_cents'=>'?nonnegative', 'fee_bps'=>'?nonnegative', 'settlement_days'=>'?nonnegative',
-            'limit_cents'=>'?nonnegative', 'enabled'=>'bool',
+            'fee_cents'=>'?nonnegative', 'fee_bps'=>'?bps', 'settlement_days'=>'?nonnegative',
+            'limit_cents'=>'?nonnegative', 'enabled'=>'bool', 'day_basis?'=>'calendar|business|unknown',
         ],
         'FundingLink' => [
             'id'=>'id', 'debt_id'=>'id', 'bill_id'=>'id', 'occurrence_date'=>'date',
@@ -264,6 +269,28 @@ final class Ledger
         return $indexed;
     }
 
+    /** Positions contain opaque contract JSON. Only interpret the known plan grammar. */
+    public function validateDebtPlan(array $plan): void
+    {
+        $object = json_decode(json_encode($plan, JSON_THROW_ON_ERROR), false, flags: JSON_THROW_ON_ERROR);
+        // History decodes empty objects as arrays. Restore only object-valued fields.
+        foreach ($object->constraints ?? [] as $rule) {
+            if (($rule->amount ?? null) === []) $rule->amount = new \stdClass();
+            if (($rule->window ?? null) === []) $rule->window = new \stdClass();
+        }
+        if (($object->change ?? null) === []) $object->change = new \stdClass();
+        $this->term($object,'PaymentTerms',[],'debt.payment_terms');
+        $this->validatePlanReferences($object);
+    }
+
+    private function validatePlanReferences(\stdClass $plan): void
+    {
+        $schedule=$this->uniqueTerms($plan->current_schedule);
+        $refs=array_merge(array_column($plan->constraints ?? [],'payment_id'),
+            array_column($plan->recurrence->anchors ?? [],'payment_id'),$plan->total->payment_ids ?? []);
+        foreach ($refs as $id) $this->check(isset($schedule[$id]),'Unknown scheduled payment');
+    }
+
     private function validateArrangements(\stdClass $terms, array $ledger): void
     {
         $this->term($terms,'Arrangements',array_column($ledger['accounts'],null,'id'),'arrangements');
@@ -295,11 +322,7 @@ final class Ledger
                 $receipts[$payment->id]=true;
             }
             $plan=$bill->payment_terms ?? null;
-            if (!$plan) continue;
-            $schedule=$this->uniqueTerms($plan->current_schedule);
-            $refs=array_merge(array_column($plan->constraints ?? [],'payment_id'),
-                array_column($plan->recurrence->anchors ?? [],'payment_id'),$plan->total->payment_ids ?? []);
-            foreach ($refs as $id) $this->check(isset($schedule[$id]),'Unknown scheduled payment');
+            if ($plan) $this->validatePlanReferences($plan);
         }
         $bills=array_column($terms->bills,null,'id');
         foreach ($terms->funding_links as $link) {
@@ -328,7 +351,7 @@ final class Ledger
     {
         $before = $r->attributes->get('ledgerBefore');
         $this->check($before && $r->isJson() && DB::transactionLevel() > 0);
-        $links = PaymentLinks::validate($r->json()->all(), $before);
+        $links = PaymentLinks::validate($r->json()->all(), $before, \FireflyIII\Solvant\History::context($r->user()->user_group_id)?->zone);
         if (isset($links['authority'])) $links['actor'] = (string)$r->user()->id;
         unset($before['revision'], $before['payment_links']);
         $links['basis'] = hash('sha256', json_encode($before, JSON_THROW_ON_ERROR));
@@ -359,12 +382,16 @@ final class Ledger
         });
     }
 
-    private function capture(Request $r, bool $store=true): array
+    public function capture(Request $r, bool $store=true, ?array &$observations=null): array
     {
         $g=$r->user()->userGroup;
+        $precise=$r->is('api/v1/status','api/v1/status-context') || \FireflyIII\Solvant\History::context($g->id) !== null;
+        $cents=static fn($amount)=>$precise ? \FireflyIII\Solvant\MinorUnits::cents((string)$amount) : (int)bcmul((string)$amount,'100',0);
         $accounts=$journals=$limits=$bills=[];
         foreach ($g->accounts()->orderBy('id')->get() as $a) {
             $entry=['id'=>$a->id,'name'=>$a->name,'type'=>$a->accountType->type,'role'=>$a->accountMeta->firstWhere('name','account_role')?->data];
+            $currencyId=$a->accountMeta->firstWhere('name','currency_id')?->data;
+            $entry['currency']=$currencyId ? DB::table('transaction_currencies')->where('id',$currencyId)->value('code') : null;
             if ($entry['role'] === 'ccAsset') {
                 $date = $a->accountMeta->firstWhere('name','cc_monthly_payment_date')?->data;
                 $entry['credit_card_type'] = $a->accountMeta->firstWhere('name','cc_type')?->data;
@@ -374,20 +401,25 @@ final class Ledger
         }
         foreach ($g->transactionJournals()->orderBy('id')->get() as $j) {
             $legs=[];
-            foreach ($j->transactions()->orderBy('id')->get() as $t) $legs[]=['account'=>$t->account_id,'cents'=>(int)bcmul($t->amount,'100',0)];
-            $journals[]=['id'=>$j->id,'group'=>$j->transaction_group_id,'type'=>$j->transactionType->type,'date'=>$j->date->toDateString(),'name'=>$j->description,'currency'=>$j->transactionCurrency->code,'legs'=>$legs,'reconciled'=>$j->transactions->every(fn($t)=>$t->reconciled),'budgets'=>$j->budgets->modelKeys(),'bill'=>$j->bill_id];
+            foreach ($j->transactions()->orderBy('id')->get() as $t) $legs[]=['account'=>$t->account_id,'cents'=>$cents($t->amount)];
+            $journals[]=['id'=>$j->id,'group'=>$j->transaction_group_id,'type'=>$j->transactionType->type,'date'=>$j->date->toDateString(),'name'=>$j->description,'currency'=>$j->transactionCurrency->code,'legs'=>$legs,'any_reconciled'=>$j->transactions->contains(fn($t)=>(bool)$t->reconciled),'reconciled'=>$j->transactions->every(fn($t)=>$t->reconciled),'budgets'=>$j->budgets->modelKeys(),'bill'=>$j->bill_id];
         }
         foreach ($g->budgets()->orderBy('id')->get() as $b) {
             foreach ($b->budgetlimits()->orderBy('id')->get() as $l) {
-                $limits[]=['id'=>$l->id,'budget'=>$b->id,'name'=>$b->name,'start'=>$l->start_date->toDateString(),'end'=>$l->end_date->toDateString(),'cents'=>(int)bcmul($l->amount,'100',0),'currency'=>$l->transactionCurrency->code,'account'=>DB::table('limit_sources')->where('limit_id',$l->id)->value('account_id')];
+                $limits[]=['id'=>$l->id,'budget'=>$b->id,'name'=>$b->name,'start'=>$l->start_date->toDateString(),'end'=>$l->end_date->toDateString(),'cents'=>$cents($l->amount),'currency'=>$l->transactionCurrency->code,'account'=>DB::table('limit_sources')->where('limit_id',$l->id)->value('account_id')];
             }
         }
         foreach ($g->bills()->orderBy('id')->get() as $b) {
             $source=DB::table('bill_sources')->where('bill_id',$b->id)->first();
-            $bills[]=['id'=>$b->id,'name'=>$b->name,'date'=>$b->date->toDateString(),'end'=>$b->end_date?->toDateString(),'active'=>(bool)$b->active,'repeat'=>$b->repeat_freq,'currency'=>$b->transactionCurrency->code,'min'=>(int)bcmul($b->amount_min,'100',0),'max'=>(int)bcmul($b->amount_max,'100',0),'account'=>$source?->account_id,'skip'=>(int)$b->skip,'partial'=>(bool)$source?->partial,'consequence'=>$source?->consequence,'free'=>$source?->free_alternative];
+            $bills[]=['id'=>$b->id,'name'=>$b->name,'date'=>$b->date->toDateString(),'end'=>$b->end_date?->toDateString(),'active'=>(bool)$b->active,'repeat'=>$b->repeat_freq,'currency'=>$b->transactionCurrency->code,'min'=>$cents($b->amount_min),'max'=>$cents($b->amount_max),'account'=>$source?->account_id,'skip'=>(int)$b->skip,'partial'=>(bool)$source?->partial,'consequence'=>$source?->consequence,'free'=>$source?->free_alternative];
         }
         $income=DB::table('expected_deposits')->whereIn('account_id',array_column($accounts,'id'))->orderBy('id')->get(['id','name','account_id','due','cents','repeat','end_date as end']);
         $household=$g->id;
+        if (\FireflyIII\Solvant\History::context($household)) {
+            $sourceOrder=$g->transactionJournals()->whereNotNull('bill_id')->whereHas('transactionType',fn($q)=>$q->where('type','Withdrawal'))->orderBy('id')->pluck('transaction_journals.id')->all();
+            $capturedOrder=array_column(array_filter($journals,static fn($j)=>$j['bill'] !== null && $j['type'] === 'Withdrawal'),'id');
+            $this->check($sourceOrder === $capturedOrder, 'Native bill journal order changed during capture',409);
+        }
         // Reconciliations are per account. Capture each closing anchor so
         // earlier evaluation dates never depend on a future reconciliation.
         $positions=[];
@@ -408,7 +440,7 @@ final class Ledger
         $reconciliations=array_values($closing);
         $data=compact('reconciliations','household','accounts','journals','limits','bills','income');
         foreach ([Terms::class,Observations::class,NativeSchedules::class] as $extension) {
-            $data+=$extension::snapshot($g);
+            $data+=$extension === NativeSchedules::class ? $extension::snapshot($g,$precise) : $extension::snapshot($g);
         }
         // One current statement per card. Transfers after its closing day reduce
         // that statement, not later purchases. Recompute on edits and reversals.
@@ -425,16 +457,21 @@ final class Ledger
             }
             $data['statements'][$i]['remaining'] = $remaining;
         }
+        $data+=\FireflyIII\Solvant\Evidence::snapshot($household);
+        $data+=\FireflyIII\Solvant\Finance::snapshot($household);
         $data['positions']=DB::table('account_positions')->whereIn('account',array_column($accounts,'id'))
             ->orderBy('account')->pluck('details')->map(static fn($v)=>json_decode($v,false,512,JSON_THROW_ON_ERROR))->all();
         $terms=DB::table('household_arrangements')->where('household',$household)->value('terms');
         $data['arrangements']=$terms===null ? null : json_decode($terms,false,512,JSON_THROW_ON_ERROR);
+        // Preserve the question for effective history without changing ledger pins.
+        $observations = $data['observations'];
         $data['income_review'] = Terms::depositReview($data);
         // A prior question about an observed deposit is not current evidence
         // once its candidate was resolved or the expectation changed.
         $open = array_column($data['income_review'], 'journal');
         foreach ($data['observations'] as $i=>$row) {
             if ($row['journal'] && isset($row['possible_income']) && !in_array($row['journal'], $open, true)) {
+                $data['observations'][$i]['income_review_evidence'] = 'suppressed';
                 $data['observations'][$i]['status'] = 'posted';
                 $data['observations'][$i]['possible_income'] = [];
                 $data['observations'][$i]['question'] = null;

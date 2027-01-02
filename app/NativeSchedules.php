@@ -5,7 +5,7 @@ use FireflyIII\Repositories\Recurring\RecurringRepositoryInterface;
 
 final class NativeSchedules
 {
-    public static function snapshot($group): array
+    public static function snapshot($group, bool $precise = false): array
     {
         $liabilities = $recurrences = [];
         foreach ($group->accounts()->with(['accountType','accountMeta'])->orderBy('id')->get() as $a) {
@@ -44,7 +44,7 @@ final class NativeSchedules
             }
             foreach ($r->recurrenceTransactions()->orderBy('id')->get() as $t) {
                 $transactions[] = ['id'=>$t->id, 'name'=>$t->description, 'currency'=>$t->transactionCurrency->code,
-                    'cents'=>(int)bcmul($t->amount,'100',0), 'source'=>$t->source_id, 'destination'=>$t->destination_id,
+                    'cents'=>$precise ? \FireflyIII\Solvant\MinorUnits::cents((string)$t->amount) : (int)bcmul($t->amount,'100',0), 'source'=>$t->source_id, 'destination'=>$t->destination_id,
                     'budget'=>$repo->getBudget($t), 'bill'=>$repo->getBillId($t)];
             }
             $recurrences[] = ['id'=>$r->id, 'name'=>$r->title, 'active'=>(bool)$r->active,

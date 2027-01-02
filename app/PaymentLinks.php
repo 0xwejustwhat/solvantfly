@@ -11,7 +11,7 @@ final class PaymentLinks
         if (!$ok) throw ValidationException::withMessages(['links'=>['Invalid payment evidence']]);
     }
 
-    public static function validate(array $body, array $ledger): array
+    public static function validate(array $body, array $ledger, ?string $zone = null): array
     {
         $fields = ['applications','returns','holds'];
         if (array_key_exists('authority',$body)) $fields[]='authority';
@@ -85,6 +85,9 @@ final class PaymentLinks
         // A reported mandate is evidence, not an API grant. One explicit
         // instruction window per route. Never infer control from asset role.
         $bills = array_column($ledger['bills'],null,'id');
+        $zone ??= $ledger['arrangements']->timezone ?? null;
+        $billTerms = [];
+        foreach ($ledger['arrangements']->bills ?? [] as $term) if ($term->native !== null) $billTerms[$term->native] = $term;
         $routes = [];
         foreach ($body['authority'] ?? [] as $m) {
             $keys = ['route','account','bill','occurrence','permission','start','end','minimum','maximum','minutes'];
@@ -103,8 +106,32 @@ final class PaymentLinks
                 self::check(is_string($m[$k]) && preg_match('/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}$/D',$m[$k])
                     && (\DateTimeImmutable::createFromFormat('!Y-m-d\TH:i',$m[$k]) ?: null)?->format('Y-m-d\TH:i')===$m[$k]);
             }
-            self::check($m['start']<$m['end']);
+            self::check(is_string($zone) && in_array($zone,\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC),true));
+            self::check(self::wall($m['start'],$zone) < self::wall($m['end'],$zone));
+            $term = $billTerms[$m['bill']] ?? null;
+            if ($m['permission'] === 'allow' && $term) {
+                self::check(($term->account_force ?? 'unknown') !== 'mandatory' || $m['account'] === $term->account_id);
+                self::check(!isset($term->accepted_account_ids) || in_array($m['account'],$term->accepted_account_ids,true));
+            }
         }
         return $body;
     }
+    /** Resolve local mandate timestamps only when they identify one instant. */
+    public static function wall(string $value, string $zone): int
+    {
+        $tz = new \DateTimeZone($zone);
+        $naive = \DateTimeImmutable::createFromFormat('!Y-m-d\TH:i',$value,new \DateTimeZone('UTC'));
+        self::check($naive && $naive->format('Y-m-d\TH:i') === $value);
+        $stamp = $naive->getTimestamp();
+        $offsets = [];
+        foreach ($tz->getTransitions($stamp-172800,$stamp+172800) as $transition) $offsets[$transition['offset']] = true;
+        $valid = [];
+        foreach (array_keys($offsets) as $offset) {
+            $candidate = (new \DateTimeImmutable('@'.($stamp-$offset)))->setTimezone($tz);
+            if ($candidate->format('Y-m-d\TH:i') === $value) $valid[] = $candidate->getTimestamp();
+        }
+        self::check(count($valid) === 1);
+        return $valid[0];
+    }
+
 }

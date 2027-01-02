@@ -41,17 +41,27 @@ final class Observations
             // A reduced deposit is not evidence that the full expected
             // amount will also arrive. Surface candidates, not settlements.
             if ($row->status === 'ambiguous' && $row->cents > 0) {
-                $row->possible_income = [];
-                foreach (DB::table('expected_deposits')->where('account_id',$row->account)->get() as $inc) {
-                    if (self::label($inc->name) === self::label($row->name)
-                        && self::occurs($inc->due,$inc->end_date,$inc->repeat,0,$row->date)) {
-                        $row->possible_income[] = $inc->id;
-                    }
-                }
+                $row->possible_income = self::candidates((array)$row,
+                    DB::table('expected_deposits')->where('account_id',$row->account)->get());
             }
+            $row->income_review_evidence = property_exists($row, 'possible_income') ? 'visible' : 'absent';
             $observations[] = (array)$row;
         }
         return compact('observations');
+    }
+
+    /** Observation eligibility uses the bank date, not the journal review window. */
+    public static function candidates(array $row, iterable $income): array
+    {
+        $ids = [];
+        foreach ($income as $flow) {
+            $inc = (object)$flow;
+            if ($inc->account_id === $row['account'] && self::label($inc->name) === self::label($row['name'])
+                && self::occurs($inc->due, $inc->end ?? $inc->end_date ?? null, $inc->repeat, 0, $row['date'])) {
+                $ids[] = $inc->id;
+            }
+        }
+        return $ids;
     }
 
     public static function write(Request $r): JsonResponse
@@ -82,13 +92,15 @@ final class Observations
             'reference'=>'required|string|max:255', 'name'=>'required|string|max:255',
             'account'=>'required|integer|min:1', 'date'=>$date,
             'cents'=>'required|integer|between:-99999999999,99999999999|not_in:0',
-            'status'=>'required|in:pending,posted,removed',
+            'status'=>'required|in:pending,posted,removed,ambiguous',
+            'question'=>'required_if:status,ambiguous|nullable|string|max:1000',
             'pending_reference'=>'nullable|string|max:255|different:reference',
             'splits'=>'sometimes|array|list|max:100', 'splits.*'=>'array:bill,date,cents',
             'splits.*.bill'=>'required|integer|min:1', 'splits.*.date'=>$date,
             'splits.*.cents'=>'required|integer|between:1,99999999999',
         ]);
         $g = $r->user()->userGroup;
+        self::check($d['status'] === 'ambiguous' || !isset($d['question']), 'Only an unresolved observation carries a question');
         $account = $g->accounts()->find($d['account']);
         self::check($account && $account->accountType->type === 'Asset account');
         $d['account'] = $account->id;
@@ -126,7 +138,7 @@ final class Observations
         $d['splits'] = json_encode($splits, JSON_THROW_ON_ERROR);
         $same = $old && $old->account === $account->id && $old->date === $d['date']
             && $old->name === $d['name'] && $old->cents === $d['cents'];
-        if ($same && ($old->status === $d['status'] || ($old->status === 'ambiguous' && $d['status'] === 'posted')) && $old->splits === $d['splits'] && $old->pending_reference === $pending) return $ok;
+        if ($same && ($old->status === $d['status'] || ($old->status === 'ambiguous' && $d['status'] === 'posted')) && $old->splits === $d['splits'] && $old->pending_reference === $pending && $old->question === ($d['question'] ?? null)) return $ok;
 
         $repo = app(TransactionGroupRepositoryInterface::class);
         $repo->setUser($r->user());
